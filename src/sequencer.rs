@@ -1,6 +1,6 @@
-use serde::{Serialize, Deserialize};
-use std::sync::{Arc, Mutex};
 use crate::synth::SynthEngine;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -47,7 +47,7 @@ impl Sequencer {
             Track::new("Track 1: Lead", 280),  // Purple
             Track::new("Track 2: Bass", 200),  // Cyan
             Track::new("Track 3: Pad", 120),   // Green
-            Track::new("Track 4: Drums", 350),  // Magenta
+            Track::new("Track 4: Drums", 350), // Magenta
         ];
 
         Self {
@@ -64,7 +64,14 @@ impl Sequencer {
         }
     }
 
-    pub fn add_note(&mut self, track_idx: usize, pitch: u8, start_tick: u32, duration_ticks: u32, velocity: u8) {
+    pub fn add_note(
+        &mut self,
+        track_idx: usize,
+        pitch: u8,
+        start_tick: u32,
+        duration_ticks: u32,
+        velocity: u8,
+    ) {
         if track_idx >= self.tracks.len() {
             return;
         }
@@ -88,10 +95,11 @@ impl Sequencer {
         }
         let notes = &mut self.tracks[track_idx].notes;
         let initial_len = notes.len();
-        notes.retain(|n| !(n.pitch == pitch && n.start_tick <= tick && tick < n.start_tick + n.duration_ticks));
+        notes.retain(|n| {
+            !(n.pitch == pitch && n.start_tick <= tick && tick < n.start_tick + n.duration_ticks)
+        });
         notes.len() < initial_len
     }
-
 
     pub fn get_note_at(&self, track_idx: usize, pitch: u8, tick: u32) -> Option<&Note> {
         if track_idx >= self.tracks.len() {
@@ -102,35 +110,56 @@ impl Sequencer {
         })
     }
 
-
     pub fn tick_duration(&self) -> std::time::Duration {
         // Seconds per beat = 60.0 / bpm
         // Seconds per tick = (60.0 / bpm) / ticks_per_beat
-        let secs_per_tick = 15.0 / self.bpm;
+        let secs_per_tick = 60.0 / (self.bpm * self.ticks_per_beat as f32);
         std::time::Duration::from_secs_f32(secs_per_tick)
     }
 
+    pub fn snap_label(&self) -> &'static str {
+        match self.snap_division {
+            1 => "1/16",
+            2 => "1/8",
+            4 => "1/4",
+            8 => "1/2",
+            _ => "1 Bar",
+        }
+    }
+
+    pub fn trigger_current_tick_notes(&self, synth: &Arc<Mutex<SynthEngine>>) {
+        let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
+        for (track_idx, track) in self.tracks.iter().enumerate() {
+            for note in &track.notes {
+                if note.start_tick == self.current_tick {
+                    synth_locked.note_on(track_idx, note.pitch, note.velocity as f32 / 127.0);
+                }
+            }
+        }
+    }
+
     pub fn advance_tick(&mut self, synth: &Arc<Mutex<SynthEngine>>) {
-        let prev_tick = self.current_tick;
         self.current_tick += 1;
 
+        let mut wrapped = false;
         if self.current_tick >= self.loop_end {
             self.current_tick = self.loop_start;
+            wrapped = true;
+        }
+
+        let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
+        if wrapped {
             // Stop any hanging notes on loop wraparound
-            let mut synth_locked = synth.lock().unwrap();
             synth_locked.all_notes_off();
         }
 
-        // Trigger notes for the current tick
-        let mut synth_locked = synth.lock().unwrap();
-        
-        // 1. Release notes ending at the current tick
-        for (track_idx, track) in self.tracks.iter().enumerate() {
-            for note in &track.notes {
-                if note.start_tick + note.duration_ticks == self.current_tick 
-                   || (self.current_tick == self.loop_start && note.start_tick + note.duration_ticks >= prev_tick + 1)
-                {
-                    synth_locked.note_off(track_idx, note.pitch);
+        // 1. Release notes ending at the current tick (only if we did not just wrap and turn all off)
+        if !wrapped {
+            for (track_idx, track) in self.tracks.iter().enumerate() {
+                for note in &track.notes {
+                    if note.start_tick + note.duration_ticks == self.current_tick {
+                        synth_locked.note_off(track_idx, note.pitch);
+                    }
                 }
             }
         }
@@ -147,21 +176,20 @@ impl Sequencer {
 
     // Capture standard MIDI files (.mid) export using `midly`
     pub fn export_to_midi(&self, filename: &str) -> Result<(), anyhow::Error> {
-        use midly::{Header, Format, Timing, TrackEvent, TrackEventKind, MetaMessage, MidiMessage};
+        use midly::{Format, Header, MetaMessage, MidiMessage, Timing, TrackEvent, TrackEventKind};
 
         let mut smf = midly::Smf::new(Header::new(
             Format::Parallel,
             Timing::Metrical(192.into()), // 192 ticks per quarter note
         ));
 
-        // Metrical tempo is beats, our ticks_per_beat = 4 (16th notes)
-        // 192 PPQ means 1 quarter note = 192 ticks in MIDI, or 48 ticks per 16th note.
-        let midi_ticks_per_seq_tick: u32 = 48; 
+        // Metrical tempo is beats, PPQ / ticks_per_beat calculates tick scale dynamics
+        let midi_ticks_per_seq_tick: u32 = 192 / self.ticks_per_beat.max(1);
 
         // Add 4 tracks
         for (track_idx, seq_track) in self.tracks.iter().enumerate() {
             let mut midi_track = Vec::new();
-            
+
             // Collect all note events (NoteOn and NoteOff)
             struct Event {
                 tick: u32,
@@ -191,7 +219,7 @@ impl Sequencer {
 
             // Convert to MIDI delta-times
             let mut last_tick = 0;
-            
+
             // Set track name metadata at start
             midi_track.push(TrackEvent {
                 delta: 0.into(),
@@ -242,8 +270,9 @@ impl Sequencer {
         }
 
         let mut buffer = Vec::new();
-        smf.write(&mut buffer).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        
+        smf.write(&mut buffer)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
         let mut file = std::fs::File::create(filename)?;
         use std::io::Write;
         file.write_all(&buffer)?;
@@ -263,8 +292,8 @@ mod tests {
         assert_eq!(seq.bpm, 120.0);
         assert_eq!(seq.current_tick, 0);
         assert_eq!(seq.max_ticks, 64);
-        assert_eq!(seq.is_playing, false);
-        assert_eq!(seq.is_recording, false);
+        assert!(!seq.is_playing);
+        assert!(!seq.is_recording);
         assert_eq!(seq.ticks_per_beat, 4);
         assert_eq!(seq.snap_division, 1);
     }
@@ -272,14 +301,22 @@ mod tests {
     #[test]
     fn test_add_and_remove_notes() {
         let mut seq = Sequencer::new();
-        
+
         // Ensure initial state is empty
         assert_eq!(seq.tracks[0].notes.len(), 0);
 
         // Add a note
         seq.add_note(0, 60, 0, 4, 80);
         assert_eq!(seq.tracks[0].notes.len(), 1);
-        assert_eq!(seq.tracks[0].notes[0], Note { pitch: 60, velocity: 80, start_tick: 0, duration_ticks: 4 });
+        assert_eq!(
+            seq.tracks[0].notes[0],
+            Note {
+                pitch: 60,
+                velocity: 80,
+                start_tick: 0,
+                duration_ticks: 4
+            }
+        );
 
         // Retrieve the note
         assert!(seq.get_note_at(0, 60, 0).is_some());
@@ -301,11 +338,68 @@ mod tests {
     #[test]
     fn test_tick_advancement() {
         let mut seq = Sequencer::new();
-        seq.current_tick = 63;
-        seq.is_playing = true;
-        
-        // Wrap around test
-        seq.current_tick = (seq.current_tick + 1) % seq.max_ticks;
+        let synth = std::sync::Arc::new(std::sync::Mutex::new(SynthEngine::new(44100.0)));
+
+        seq.current_tick = 0;
+        seq.loop_start = 0;
+        seq.loop_end = 4;
+        seq.max_ticks = 64;
+
+        // Add note starting at tick 1, duration 2
+        seq.add_note(0, 60, 1, 2, 80);
+
+        // Initial tick (0) -> advance to tick 1
+        seq.advance_tick(&synth);
+        assert_eq!(seq.current_tick, 1);
+        // Verify note-on was triggered
+        assert_eq!(synth.lock().unwrap().voices.len(), 1);
+        assert_eq!(synth.lock().unwrap().voices[0].note, 60);
+
+        // Tick 1 -> advance to tick 2 (note continues playing)
+        seq.advance_tick(&synth);
+        assert_eq!(seq.current_tick, 2);
+
+        // Tick 2 -> advance to tick 3 (note finishes, goes to Release)
+        seq.advance_tick(&synth);
+        assert_eq!(seq.current_tick, 3);
+        assert_eq!(synth.lock().unwrap().voices.len(), 1);
+
+        // Tick 3 -> advance to tick 4 (reaches loop_end, wraps to loop_start which is 0, turns all notes off)
+        seq.advance_tick(&synth);
         assert_eq!(seq.current_tick, 0);
+    }
+
+    #[test]
+    fn test_trigger_current_tick_notes() {
+        let mut seq = Sequencer::new();
+        let synth = std::sync::Arc::new(std::sync::Mutex::new(SynthEngine::new(44100.0)));
+
+        seq.current_tick = 0;
+        seq.add_note(0, 64, 0, 4, 100);
+
+        // Trigger notes at current tick (0)
+        seq.trigger_current_tick_notes(&synth);
+        assert_eq!(synth.lock().unwrap().voices.len(), 1);
+        assert_eq!(synth.lock().unwrap().voices[0].note, 64);
+    }
+
+    #[test]
+    fn test_advance_tick_loop_wrap_notes() {
+        let mut seq = Sequencer::new();
+        let synth = std::sync::Arc::new(std::sync::Mutex::new(SynthEngine::new(44100.0)));
+
+        seq.current_tick = 3;
+        seq.loop_start = 0;
+        seq.loop_end = 4;
+        seq.max_ticks = 64;
+
+        // Add note starting at tick 0
+        seq.add_note(0, 62, 0, 2, 80);
+
+        // Tick 3 -> advance to 4 (wraps to 0), should trigger note-on at 0
+        seq.advance_tick(&synth);
+        assert_eq!(seq.current_tick, 0);
+        assert_eq!(synth.lock().unwrap().voices.len(), 1);
+        assert_eq!(synth.lock().unwrap().voices[0].note, 62);
     }
 }

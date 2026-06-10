@@ -1,7 +1,7 @@
+use crate::config::*;
+use crate::synth::{InstrumentType, SynthEngine};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use crate::synth::{SynthEngine, InstrumentType};
-use crate::config::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MixerFocusField {
@@ -20,12 +20,18 @@ pub fn draw_mixer(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(COLOR_SURFACE0))
-        .title(Span::styled(" MULTI-TRACK MIXER ", Style::default().fg(COLOR_MAUVE).bold()));
+        .title(Span::styled(
+            " MULTI-TRACK MIXER ",
+            Style::default().fg(COLOR_MAUVE).bold(),
+        ));
 
     f.render_widget(main_block, area);
 
-    let inner_area = area.inner(&Margin { horizontal: 2, vertical: 2 });
-    
+    let inner_area = area.inner(&Margin {
+        horizontal: 2,
+        vertical: 2,
+    });
+
     // Split area into 4 columns (one for each track)
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -68,12 +74,22 @@ pub fn draw_mixer(
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(border_style)
-            .title(Span::styled(format!(" Track {} ", i + 1), if is_track_focused { Style::default().fg(COLOR_YELLOW).bold() } else { Style::default().fg(track_color) }));
+            .title(Span::styled(
+                format!(" Track {} ", i + 1),
+                if is_track_focused {
+                    Style::default().fg(COLOR_YELLOW).bold()
+                } else {
+                    Style::default().fg(track_color)
+                },
+            ));
 
         let strip_area = cols[i];
         f.render_widget(strip_block, strip_area);
 
-        let strip_inner = strip_area.inner(&Margin { horizontal: 1, vertical: 1 });
+        let strip_inner = strip_area.inner(&Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
 
         // Lay out controls inside channel strip:
         // - Name & Engine indicator (2 lines)
@@ -83,16 +99,19 @@ pub fn draw_mixer(
         let strip_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),  // Header
-                Constraint::Min(6),     // VU + Fader
-                Constraint::Length(3),  // Panning fader
-                Constraint::Length(2),  // Mute / Solo buttons
+                Constraint::Length(3), // Header
+                Constraint::Min(6),    // VU + Fader
+                Constraint::Length(3), // Panning fader
+                Constraint::Length(2), // Mute / Solo buttons
             ])
             .split(strip_inner);
 
         // 1. Header
         let name_p = Paragraph::new(vec![
-            Line::from(vec![Span::styled(&inst.name, Style::default().fg(track_color).bold())]),
+            Line::from(vec![Span::styled(
+                &inst.name,
+                Style::default().fg(track_color).bold(),
+            )]),
             Line::from(vec![Span::styled(
                 match inst.inst_type {
                     InstrumentType::Subtractive => "Virtual Analog",
@@ -102,7 +121,7 @@ pub fn draw_mixer(
                     InstrumentType::Additive => "Harmonic Organ",
                     InstrumentType::Supersaw => "Super-Saw Lead",
                 },
-                Style::default().fg(COLOR_SUBTEXT).italic()
+                Style::default().fg(COLOR_SUBTEXT).italic(),
             )]),
         ])
         .alignment(Alignment::Center);
@@ -122,13 +141,7 @@ pub fn draw_mixer(
 
         // Draw vertical volume slider
         let vol_focused = is_track_focused && focused_field == MixerFocusField::TrackVolume;
-        draw_vertical_fader(
-            f,
-            vol_chunks[1],
-            inst.volume,
-            vol_focused,
-            track_color,
-        );
+        draw_vertical_fader(f, vol_chunks[1], inst.volume, vol_focused, track_color);
 
         // 3. Pan Control
         let pan_focused = is_track_focused && focused_field == MixerFocusField::TrackPan;
@@ -159,8 +172,14 @@ pub fn draw_mixer(
         };
 
         let pan_p = Paragraph::new(vec![
-            Line::from(vec![Span::styled(format!("Pan: < {} >", pan_bar), pan_style)]),
-            Line::from(vec![Span::styled(pan_label, Style::default().fg(COLOR_SUBTEXT))]),
+            Line::from(vec![Span::styled(
+                format!("Pan: < {} >", pan_bar),
+                pan_style,
+            )]),
+            Line::from(vec![Span::styled(
+                pan_label,
+                Style::default().fg(COLOR_SUBTEXT),
+            )]),
         ])
         .alignment(Alignment::Center)
         .block(Block::default());
@@ -169,7 +188,10 @@ pub fn draw_mixer(
         // 4. Mute / Solo badges
         let mut buttons_line = Vec::new();
         if inst.mute {
-            buttons_line.push(Span::styled(" MUTE ", Style::default().bg(COLOR_RED).fg(COLOR_BASE).bold()));
+            buttons_line.push(Span::styled(
+                " MUTE ",
+                Style::default().bg(COLOR_RED).fg(COLOR_BASE).bold(),
+            ));
         } else {
             buttons_line.push(Span::styled(" mute ", Style::default().fg(COLOR_SUBTEXT)));
         }
@@ -177,7 +199,10 @@ pub fn draw_mixer(
         buttons_line.push(Span::raw(" "));
 
         if inst.solo {
-            buttons_line.push(Span::styled(" SOLO ", Style::default().bg(COLOR_GREEN).fg(COLOR_BASE).bold()));
+            buttons_line.push(Span::styled(
+                " SOLO ",
+                Style::default().bg(COLOR_GREEN).fg(COLOR_BASE).bold(),
+            ));
         } else {
             buttons_line.push(Span::styled(" solo ", Style::default().fg(COLOR_SUBTEXT)));
         }
@@ -208,7 +233,7 @@ fn draw_vu_meter(f: &mut Frame, area: Rect, peak: f32, is_muted: bool) {
     for y in 0..height {
         let draw_y = start_y + y as u16;
         let is_filled = (height - 1 - y) < filled_height;
-        
+
         let color = if is_filled {
             // Colors: top 20% red, next 20% yellow, bottom 60% green
             let percent_height = (height - 1 - y) as f32 / height as f32;
@@ -224,20 +249,15 @@ fn draw_vu_meter(f: &mut Frame, area: Rect, peak: f32, is_muted: bool) {
         };
 
         for x in 0..width.min(2) {
-            f.buffer_mut().get_mut(start_x + x as u16, draw_y)
+            f.buffer_mut()
+                .get_mut(start_x + x as u16, draw_y)
                 .set_char(if is_filled { '█' } else { '░' })
                 .set_style(Style::default().fg(color));
         }
     }
 }
 
-fn draw_vertical_fader(
-    f: &mut Frame,
-    area: Rect,
-    vol: f32,
-    is_focused: bool,
-    color: Color,
-) {
+fn draw_vertical_fader(f: &mut Frame, area: Rect, vol: f32, is_focused: bool, color: Color) {
     let height = area.height as usize;
     let width = area.width as usize;
 
@@ -267,11 +287,23 @@ fn draw_vertical_fader(
         let draw_y = start_y + y as u16;
         if y == cap_pos {
             // Fader cap knob
-            f.buffer_mut().get_mut(start_x - 1, draw_y).set_char('█').set_style(cap_style);
-            f.buffer_mut().get_mut(start_x, draw_y).set_char('█').set_style(cap_style);
-            f.buffer_mut().get_mut(start_x + 1, draw_y).set_char('█').set_style(cap_style);
+            f.buffer_mut()
+                .get_mut(start_x - 1, draw_y)
+                .set_char('█')
+                .set_style(cap_style);
+            f.buffer_mut()
+                .get_mut(start_x, draw_y)
+                .set_char('█')
+                .set_style(cap_style);
+            f.buffer_mut()
+                .get_mut(start_x + 1, draw_y)
+                .set_char('█')
+                .set_style(cap_style);
         } else {
-            f.buffer_mut().get_mut(start_x, draw_y).set_char('│').set_style(stem_style);
+            f.buffer_mut()
+                .get_mut(start_x, draw_y)
+                .set_char('│')
+                .set_style(stem_style);
         }
     }
 
@@ -292,10 +324,13 @@ fn draw_vertical_fader(
         .alignment(Alignment::Center)
         .style(label_style);
 
-    f.render_widget(label_p, Rect {
-        x: area.x,
-        y: area.y + area.height - 1,
-        width: area.width,
-        height: 1,
-    });
+    f.render_widget(
+        label_p,
+        Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        },
+    );
 }

@@ -18,11 +18,11 @@ Designed with a sleek **Catppuccin Mocha** dark mode palette and animated elemen
 
 | Sequencer & Piano Roll | Synthesizer Editor |
 | --- | --- |
-| <img src="images/piano_roll.png" width="600" />| _<img src="images/synth.png" width="600" /> |
+| <img src="images/piano_roll.png" width="600" />| <img src="images/synth.png" width="600" /> |
 
 | Audio Mixer Board | MIDI Connections Manager |
 | --- | --- |
-| <img src="images/mixer.png" width="600" /> | _<img src="images/dev.png" width="600" /> |
+| <img src="images/mixer.png" width="600" /> | <img src="images/dev.png" width="600" /> |
 
 ### 1. Extensible Polyphonic Synthesis Engines
 Each of the 4 mixer tracks can be loaded with any of our 6 standard and physical-modeled synthesizers:
@@ -45,8 +45,8 @@ Each of the 4 mixer tracks can be loaded with any of our 6 standard and physical
 
 ### 4. Interactive Mixer & DSP Rack
 * Multi-channel mixer board featuring volume sliders, panning dials, track mute, and solo controls.
-* Master stereo delay unit (Feedback & Delay Time controls) and global resonant filter rack.
-* Floating real-time soundwave visualizer rendering master output waveforms using custom Braille canvas cells.
+* Master stereo delay unit (Feedback & Delay Time controls) and global resonant filter rack (adjustable in the Synth Parameter Editor tab).
+* Floating real-time soundwave visualizer rendering master output waveforms using custom block/bar visualizer cells.
 
 ---
 
@@ -125,12 +125,13 @@ Navigate screens and trigger sound controls with responsive hotkeys:
 | `4` | Switch to **MIDI Devices Connection Manager** |
 | `5` | Switch to **Help Screen & Manual** |
 | `Space` | Toggle Playback Transport (outside Piano Roll grid) |
-| `P` / `p` | Toggle Playback Transport |
+| `P` / `p` | Toggle Playback Transport (outside QWERTY virtual keyboard active area) |
 | `R` / `r` | Toggle Recording Armed/Muted (outside Devices tab) |
 | `Ctrl+S` / `Ctrl+s` | Save Project Session (`.json`) |
 | `Ctrl+O` / `Ctrl+o` | Load Project Session (`.json`) |
 | `Ctrl+E` / `Ctrl+e` | Export Song to Standard MIDI File (`.mid`) |
-| `Esc` / `Q` / `q` | Exit Application / Close Dialog Modals |
+| `q` / `Q` | Exit Application (when modals are closed) |
+| `Esc` | Close Dialog Modals |
 
 ### 1. Sequencer View (Piano Roll)
 | Key | Action |
@@ -141,23 +142,23 @@ Navigate screens and trigger sound controls with responsive hotkeys:
 | `]` | Increase Grid Snap quantization (`1 Bar` ➔ `1/2` ➔ `1/4` ➔ `1/8` ➔ `1/16`) |
 | `-` | Shrink new note duration (Subtracts `1` tick) |
 | `+` / `=` | Grow new note duration (Adds `1` tick) |
-| `A` through `;` | Play computer virtual keyboard (QWERTY White Keys) |
-| `W` through `P` | Play computer virtual keyboard (QWERTY Black Keys) |
+| `a` through `;` | Play computer virtual keyboard (QWERTY White Keys, lowercase) |
+| `w` through `p` | Play computer virtual keyboard (QWERTY Black Keys, lowercase) |
 
 ### 2. Synth Editor Tab
 | Key | Action |
 | :--- | :--- |
 | `Tab` / `Shift+Tab` | Cycle focus between Envelope, Filter, and Engine parameters |
-| `Left` / `Right Arrow` | Decrement / Increment focused parameter value |
-| `Down` / `Up Arrow` | Jump to previous / next parameter rows |
+| `Left` / `Right` / `Down` / `Up Arrow` | Adjust focused parameter value (Left/Down to decrement, Right/Up to increment) |
 
 ### 3. Mixer Board Tab
 | Key | Action |
 | :--- | :--- |
-| `Tab` / `Shift+Tab` | Cycle focus between Volume, Pan, Mute, and Solo strips |
-| `Left` / `Right Arrow` | Shift focus to another instrument track (Track 1 - 4) |
-| `Up` / `Down Arrow` | Adjust volume level or panning direction |
-| `Enter` | Toggle active Mute / Solo states |
+| `Tab` / `Shift+Tab` | Cycle focus to another instrument track (Track 1 - 4) |
+| `Up` / `Down Arrow` | Cycle focus between Volume and Pan fields |
+| `Left` / `Right Arrow` | Adjust focused parameter value (Volume/Pan) |
+| `M` / `m` | Toggle Track Mute |
+| `S` / `s` | Toggle Track Solo |
 
 ### 4. MIDI Devices Manager Tab
 | Key | Action |

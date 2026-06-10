@@ -1,22 +1,20 @@
-use std::sync::{Arc, Mutex};
-use midir::{MidiInput, MidiInputConnection};
 use crate::synth::SynthEngine;
+use midir::{MidiInput, MidiInputConnection};
+use std::sync::{Arc, Mutex};
 
 pub struct MidiManager {
-    midi_input: Option<MidiInput>,
     connection: Option<MidiInputConnection<()>>,
     pub ports: Vec<String>,
     pub selected_port_idx: Option<usize>,
     pub connected_port_name: Option<String>,
     pub last_midi_message: Arc<Mutex<Option<String>>>,
+    pub is_recording: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MidiManager {
     pub fn new() -> Self {
-        let midi_input = MidiInput::new("midi-tui-input").ok();
         let mut ports = Vec::new();
-
-        if let Some(ref input) = midi_input {
+        if let Ok(input) = MidiInput::new("midi-tui-input") {
             for port in input.ports() {
                 if let Ok(name) = input.port_name(&port) {
                     ports.push(name);
@@ -25,18 +23,18 @@ impl MidiManager {
         }
 
         Self {
-            midi_input,
             connection: None,
             ports,
             selected_port_idx: None,
             connected_port_name: None,
             last_midi_message: Arc::new(Mutex::new(None)),
+            is_recording: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     pub fn refresh_ports(&mut self) {
         self.ports.clear();
-        if let Some(ref input) = self.midi_input {
+        if let Ok(input) = MidiInput::new("midi-tui-input") {
             for port in input.ports() {
                 if let Ok(name) = input.port_name(&port) {
                     self.ports.push(name);
@@ -55,47 +53,35 @@ impl MidiManager {
         // Disconnect existing first
         self.disconnect();
 
-        let midi_input = self.midi_input.take().ok_or_else(|| {
-            anyhow::anyhow!("MIDI input subsystem not initialized or already connected")
-        })?;
-
+        let midi_input = MidiInput::new("midi-tui-input")?;
         let ports = midi_input.ports();
-        let port = match ports.get(port_idx) {
-            Some(p) => p,
-            None => {
-                self.midi_input = Some(midi_input);
-                return Err(anyhow::anyhow!("Selected MIDI port index out of range"));
-            }
-        };
+        let port = ports
+            .get(port_idx)
+            .ok_or_else(|| anyhow::anyhow!("Selected MIDI port index out of range"))?;
 
+        let port_name = midi_input.port_name(port)?;
 
-        let port_name = match midi_input.port_name(port) {
-            Ok(name) => name,
-            Err(e) => {
-                self.midi_input = Some(midi_input);
-                return Err(anyhow::anyhow!("MIDI port name query error: {:?}", e));
-            }
-        };
-        
         let synth_clone = Arc::clone(&synth);
         let last_msg_clone = Arc::clone(&self.last_midi_message);
+        let is_recording_clone = Arc::clone(&self.is_recording);
 
         // Build callback to process physical MIDI input
-        let conn = match midi_input.connect(
-            port,
-            "midi-tui-connection",
-            move |_timestamp, message, _| {
-                parse_midi_message(message, &synth_clone, &recording_sender, &last_msg_clone);
-            },
-            (),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                // If connection failed, recreate midi_input so user can try again
-                self.midi_input = MidiInput::new("midi-tui-input").ok();
-                return Err(anyhow::anyhow!("MIDI connection error: {:?}", e));
-            }
-        };
+        let conn = midi_input
+            .connect(
+                port,
+                "midi-tui-connection",
+                move |_timestamp, message, _| {
+                    parse_midi_message(
+                        message,
+                        &synth_clone,
+                        &recording_sender,
+                        &last_msg_clone,
+                        &is_recording_clone,
+                    );
+                },
+                (),
+            )
+            .map_err(|e| anyhow::anyhow!("MIDI connection error: {:?}", e))?;
 
         self.connection = Some(conn);
         self.selected_port_idx = Some(port_idx);
@@ -111,8 +97,6 @@ impl MidiManager {
         if let Some(conn) = self.connection.take() {
             conn.close();
         }
-        // Reinitialize midi_input subsystem to allow scanning ports again
-        self.midi_input = MidiInput::new("midi-tui-input").ok();
         self.selected_port_idx = None;
         self.connected_port_name = None;
         if let Ok(mut msg) = self.last_midi_message.lock() {
@@ -123,19 +107,52 @@ impl MidiManager {
     pub fn is_connected(&self) -> bool {
         self.connection.is_some()
     }
+
+    pub fn check_connection(&mut self, synth: &Arc<Mutex<SynthEngine>>) {
+        if let Some(ref connected_name) = self.connected_port_name {
+            let mut found = false;
+            if let Ok(input) = MidiInput::new("midi-tui-input") {
+                for port in input.ports() {
+                    if let Ok(name) = input.port_name(&port)
+                        && name == *connected_name
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                self.disconnect();
+                let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
+                synth_locked.all_notes_off();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum MidiRecordEvent {
-    NoteOn { note: u8, velocity: u8 },
-    NoteOff { note: u8 },
-    ControlChange { controller: u8, value: u8 },
+    NoteOn {
+        note: u8,
+        velocity: u8,
+        track_idx: usize,
+    },
+    NoteOff {
+        note: u8,
+        track_idx: usize,
+    },
+    ControlChange {
+        controller: u8,
+        value: u8,
+    },
 }
 
 pub fn pitch_to_name(pitch: u8) -> String {
     let oct = (pitch / 12) as i32 - 1;
     let note_idx = pitch % 12;
-    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
     format!("{}{}", names[note_idx as usize], oct)
 }
 
@@ -161,6 +178,7 @@ fn parse_midi_message(
     synth: &Arc<Mutex<SynthEngine>>,
     recording_sender: &std::sync::mpsc::Sender<MidiRecordEvent>,
     last_midi_message: &Arc<Mutex<Option<String>>>,
+    is_recording: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     if message.is_empty() {
         return;
@@ -171,12 +189,13 @@ fn parse_midi_message(
     let _channel = status & 0x0F; // For now we mix globally or map based on track
 
     match msg_type {
-        0x90 => { // Note On
+        0x90 => {
+            // Note On
             if message.len() >= 3 {
                 let note = message[1];
                 let velocity = message[2];
-                
-                let mut synth_locked = synth.lock().unwrap();
+
+                let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
 
                 // Determine active track based on instrument mapping
                 // Channel 0 -> Track 0, Channel 1 -> Track 1, Channel 2 -> Track 2, Channel 3 -> Track 3.
@@ -184,17 +203,28 @@ fn parse_midi_message(
 
                 if velocity > 0 {
                     synth_locked.note_on(track_idx, note, velocity as f32 / 127.0);
-                    let _ = recording_sender.send(MidiRecordEvent::NoteOn { note, velocity });
-                    
+                    if is_recording.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = recording_sender.send(MidiRecordEvent::NoteOn {
+                            note,
+                            velocity,
+                            track_idx,
+                        });
+                    }
+
                     let note_name = pitch_to_name(note);
-                    let log_str = format!("Note ON: {} (MIDI Note {}, Velocity {})", note_name, note, velocity);
+                    let log_str = format!(
+                        "Note ON: {} (MIDI Note {}, Velocity {})",
+                        note_name, note, velocity
+                    );
                     if let Ok(mut msg) = last_midi_message.lock() {
                         *msg = Some(log_str);
                     }
                 } else {
                     synth_locked.note_off(track_idx, note);
-                    let _ = recording_sender.send(MidiRecordEvent::NoteOff { note });
-                    
+                    if is_recording.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = recording_sender.send(MidiRecordEvent::NoteOff { note, track_idx });
+                    }
+
                     let note_name = pitch_to_name(note);
                     let log_str = format!("Note OFF: {} (MIDI Note {})", note_name, note);
                     if let Ok(mut msg) = last_midi_message.lock() {
@@ -203,14 +233,17 @@ fn parse_midi_message(
                 }
             }
         }
-        0x80 => { // Note Off
+        0x80 => {
+            // Note Off
             if message.len() >= 2 {
                 let note = message[1];
-                let mut synth_locked = synth.lock().unwrap();
+                let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
                 let track_idx = (_channel as usize).min(3);
                 synth_locked.note_off(track_idx, note);
-                let _ = recording_sender.send(MidiRecordEvent::NoteOff { note });
-                
+                if is_recording.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = recording_sender.send(MidiRecordEvent::NoteOff { note, track_idx });
+                }
+
                 let note_name = pitch_to_name(note);
                 let log_str = format!("Note OFF: {} (MIDI Note {})", note_name, note);
                 if let Ok(mut msg) = last_midi_message.lock() {
@@ -218,47 +251,57 @@ fn parse_midi_message(
                 }
             }
         }
-        0xB0 => { // Control Change (Knobs / Faders)
+        0xB0 => {
+            // Control Change (Knobs / Faders)
             if message.len() >= 3 {
                 let controller = message[1];
                 let value = message[2];
-                let mut synth_locked = synth.lock().unwrap();
+                let mut synth_locked = synth.lock().unwrap_or_else(|e| e.into_inner());
                 let track_idx = (_channel as usize).min(3);
-                
+
                 // Map standard CC dials to control volumes, panning, ADSR envelope settings, and filters
                 match controller {
-                    7 => { // Volume fader: scale 0-127 to 0.0-1.0
+                    7 => {
+                        // Volume fader: scale 0-127 to 0.0-1.0
                         synth_locked.instruments[track_idx].volume = value as f32 / 127.0;
                     }
-                    10 => { // Stereo Pan knob: scale 0-127 to -1.0 to 1.0
-                        synth_locked.instruments[track_idx].pan = (value as f32 / 127.0) * 2.0 - 1.0;
+                    10 => {
+                        // Stereo Pan knob: scale 0-127 to -1.0 to 1.0
+                        synth_locked.instruments[track_idx].pan =
+                            (value as f32 / 127.0) * 2.0 - 1.0;
                     }
-                    73 => { // ADSR Attack: scale 0-127 to 0.001s-2.0s
+                    73 => {
+                        // ADSR Attack: scale 0-127 to 0.001s-2.0s
                         let mut adsr = synth_locked.instruments[track_idx].adsr;
                         adsr.attack = 0.001 + (value as f32 / 127.0) * 1.999;
                         synth_locked.update_adsr(track_idx, adsr);
                     }
-                    79 => { // ADSR Decay: scale 0-127 to 0.01s-3.0s
+                    79 => {
+                        // ADSR Decay: scale 0-127 to 0.01s-3.0s
                         let mut adsr = synth_locked.instruments[track_idx].adsr;
                         adsr.decay = 0.01 + (value as f32 / 127.0) * 2.99;
                         synth_locked.update_adsr(track_idx, adsr);
                     }
-                    75 => { // ADSR Sustain: scale 0-127 to 0.0-1.0
+                    75 => {
+                        // ADSR Sustain: scale 0-127 to 0.0-1.0
                         let mut adsr = synth_locked.instruments[track_idx].adsr;
                         adsr.sustain = value as f32 / 127.0;
                         synth_locked.update_adsr(track_idx, adsr);
                     }
-                    72 => { // ADSR Release: scale 0-127 to 0.01s-4.0s
+                    72 => {
+                        // ADSR Release: scale 0-127 to 0.01s-4.0s
                         let mut adsr = synth_locked.instruments[track_idx].adsr;
                         adsr.release = 0.01 + (value as f32 / 127.0) * 3.99;
                         synth_locked.update_adsr(track_idx, adsr);
                     }
-                    74 => { // Filter Cutoff: scale 0-127 to 50Hz-8000Hz
+                    74 => {
+                        // Filter Cutoff: scale 0-127 to 50Hz-8000Hz
                         let cutoff = 50.0 + (value as f32 / 127.0) * 7950.0;
                         let resonance = synth_locked.filter_resonance;
                         synth_locked.update_filter(cutoff, resonance);
                     }
-                    71 => { // Filter Resonance: scale 0-127 to 0.1-5.0
+                    71 => {
+                        // Filter Resonance: scale 0-127 to 0.1-5.0
                         let resonance = 0.1 + (value as f32 / 127.0) * 4.9;
                         let cutoff = synth_locked.filter_cutoff;
                         synth_locked.update_filter(cutoff, resonance);
@@ -268,9 +311,12 @@ fn parse_midi_message(
 
                 // Send the ControlChange event to the recording channel so the App can log/monitor it!
                 let _ = recording_sender.send(MidiRecordEvent::ControlChange { controller, value });
-                
+
                 let cc_name = get_cc_name(controller);
-                let log_str = format!("Control Change: CC {} ({}) = {}", controller, cc_name, value);
+                let log_str = format!(
+                    "Control Change: CC {} ({}) = {}",
+                    controller, cc_name, value
+                );
                 if let Ok(mut msg) = last_midi_message.lock() {
                     *msg = Some(log_str);
                 }

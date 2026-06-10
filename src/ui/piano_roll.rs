@@ -1,7 +1,7 @@
+use crate::config::*;
+use crate::sequencer::Sequencer;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use crate::sequencer::Sequencer;
-use crate::config::*;
 
 #[derive(Debug, Clone)]
 pub struct PianoRollState {
@@ -12,6 +12,7 @@ pub struct PianoRollState {
     pub cursor_pitch: u8,
     pub selected_note_idx: Option<usize>,
     pub note_duration_default: u32, // default ticks for new notes
+    pub grid_rendered_area: Rect,
 }
 
 impl Default for PianoRollState {
@@ -24,6 +25,7 @@ impl Default for PianoRollState {
             cursor_pitch: 60, // Cursor at C4 (note 60)
             selected_note_idx: None,
             note_duration_default: 4, // 1 beat
+            grid_rendered_area: Rect::default(),
         }
     }
 }
@@ -42,14 +44,12 @@ pub fn draw_piano_roll(
     // Right: Grid sequencer (the rest)
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(8),
-            Constraint::Min(20),
-        ])
+        .constraints([Constraint::Length(8), Constraint::Min(20)])
         .split(area);
 
     let kbd_area = chunks[0];
     let grid_area = chunks[1];
+    state.grid_rendered_area = grid_area;
 
     let grid_height = grid_area.height.saturating_sub(2) as usize; // height without top/bottom borders
     let grid_width = grid_area.width.saturating_sub(2) as usize;
@@ -60,12 +60,13 @@ pub fn draw_piano_roll(
 
     // Scroll calculations
     // Keep cursor visible vertically
-    let min_pitch = state.scroll_pitch;
-    let max_pitch = state.scroll_pitch + grid_height as u8 - 1;
-    if state.cursor_pitch < min_pitch {
+    let min_pitch = state.scroll_pitch as i32;
+    let max_pitch = state.scroll_pitch as i32 + grid_height as i32 - 1;
+    if (state.cursor_pitch as i32) < min_pitch {
         state.scroll_pitch = state.cursor_pitch;
-    } else if state.cursor_pitch > max_pitch {
-        state.scroll_pitch = state.cursor_pitch - grid_height as u8 + 1;
+    } else if (state.cursor_pitch as i32) > max_pitch {
+        state.scroll_pitch =
+            ((state.cursor_pitch as i32) - grid_height as i32 + 1).clamp(0, 127) as u8;
     }
 
     // Keep cursor visible horizontally
@@ -78,7 +79,13 @@ pub fn draw_piano_roll(
     }
 
     // 1. Draw Keyboard Roll on Left
-    draw_keyboard_roll(f, kbd_area, state.scroll_pitch, grid_height, state.cursor_pitch);
+    draw_keyboard_roll(
+        f,
+        kbd_area,
+        state.scroll_pitch,
+        grid_height,
+        state.cursor_pitch,
+    );
 
     // 2. Draw Sequencer Grid on Right
     // We construct a custom grid using a double buffer or direct character writing in f.buffer_mut()
@@ -91,21 +98,39 @@ pub fn draw_piano_roll(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(COLOR_SURFACE0))
         .title(vec![
-            Span::styled(format!(" TRACK {} ({}) ", state.active_track_idx + 1, active_track.name), Style::default().fg(track_color).bold()),
-            Span::styled(format!(" Cursor: {} (Tick {}) ", pitch_to_name(state.cursor_pitch), state.cursor_tick), Style::default().fg(COLOR_TEXT)),
-            Span::styled(format!(" Snap: {} [Default Len: {} ticks] [Vol: {}%] ", 
-                match sequencer.snap_division {
-                    1 => "1/16",
-                    2 => "1/8",
-                    4 => "1/4",
-                    8 => "1/2",
-                    _ => "1 Bar",
-                },
-                state.note_duration_default,
-                active_track.notes.iter().find(|n| n.pitch == state.cursor_pitch && n.start_tick == state.cursor_tick).map(|n| n.velocity).unwrap_or(100)
-            ), Style::default().fg(COLOR_SUBTEXT)),
+            Span::styled(
+                format!(
+                    " TRACK {} ({}) ",
+                    state.active_track_idx + 1,
+                    active_track.name
+                ),
+                Style::default().fg(track_color).bold(),
+            ),
+            Span::styled(
+                format!(
+                    " Cursor: {} (Tick {}) ",
+                    pitch_to_name(state.cursor_pitch),
+                    state.cursor_tick
+                ),
+                Style::default().fg(COLOR_TEXT),
+            ),
+            Span::styled(
+                format!(
+                        " Snap: {} [Default Len: {} ticks] [Vol: {}%] ",
+                        sequencer.snap_label(),
+                        state.note_duration_default,
+                        active_track
+                            .notes
+                            .iter()
+                            .find(|n| n.pitch == state.cursor_pitch
+                                && n.start_tick == state.cursor_tick)
+                            .map(|n| n.velocity)
+                            .unwrap_or(100)
+                    ),
+                Style::default().fg(COLOR_SUBTEXT),
+            ),
         ]);
-    
+
     f.render_widget(grid_block, grid_area);
 
     // Grid rendering logic:
@@ -113,7 +138,8 @@ pub fn draw_piano_roll(
     // Inner loop over X (ticks, from scroll_tick onwards)
     for y_offset in 0..grid_height {
         let draw_y = start_y + y_offset as u16;
-        let pitch = state.scroll_pitch + grid_height as u8 - 1 - y_offset as u8;
+        let pitch = (state.scroll_pitch as i32 + grid_height as i32 - 1 - y_offset as i32)
+            .clamp(0, 127) as u8;
         let is_black = is_black_key(pitch);
 
         for x_offset in 0..grid_width {
@@ -122,19 +148,26 @@ pub fn draw_piano_roll(
 
             if tick >= sequencer.max_ticks {
                 // Beyond song length, draw empty space with dark gray dots
-                f.buffer_mut().get_mut(draw_x, draw_y)
+                f.buffer_mut()
+                    .get_mut(draw_x, draw_y)
                     .set_char('·')
                     .set_style(Style::default().fg(COLOR_SURFACE0));
                 continue;
             }
 
             // Determine baseline background style for the grid cell
-            let is_beat = (tick % sequencer.ticks_per_beat) == 0;
-            let is_measure = (tick % (sequencer.ticks_per_beat * 4)) == 0;
+            let is_beat = tick.is_multiple_of(sequencer.ticks_per_beat);
+            let is_measure = tick.is_multiple_of(sequencer.ticks_per_beat * 4);
 
-            let mut cell_char = if is_measure { '┃' } else if is_beat { '│' } else { '░' };
+            let mut cell_char = if is_measure {
+                '┃'
+            } else if is_beat {
+                '│'
+            } else {
+                '░'
+            };
             let mut cell_style = if is_measure {
-                Style::default().fg(COLOR_SURFACE0)
+                Style::default().fg(COLOR_SURFACE1)
             } else if is_beat {
                 Style::default().fg(COLOR_SURFACE0)
             } else if is_black {
@@ -152,23 +185,30 @@ pub fn draw_piano_roll(
                 cell_char = '╬';
             } else if is_cursor_row {
                 cell_style = cell_style.bg(COLOR_SURFACE0);
-                if cell_char == '░' { cell_char = '─'; }
+                if cell_char == '░' {
+                    cell_char = '─';
+                }
             } else if is_cursor_col {
                 cell_style = cell_style.bg(COLOR_SURFACE0);
-                if cell_char == '░' { cell_char = '│'; }
+                if cell_char == '░' {
+                    cell_char = '│';
+                }
             }
 
             // Check if there's a note at this cell
             if let Some(note) = sequencer.get_note_at(state.active_track_idx, pitch, tick) {
                 // Highlight color depending on if it's the start or body of the note
                 let is_start = note.start_tick == tick;
-                let is_selected = state.selected_note_idx.map(|idx| {
-                    if let Some(sel_n) = active_track.notes.get(idx) {
-                        sel_n.pitch == note.pitch && sel_n.start_tick == note.start_tick
-                    } else {
-                        false
-                    }
-                }).unwrap_or(false);
+                let is_selected = state
+                    .selected_note_idx
+                    .map(|idx| {
+                        if let Some(sel_n) = active_track.notes.get(idx) {
+                            sel_n.pitch == note.pitch && sel_n.start_tick == note.start_tick
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
 
                 let fill_color = if is_selected {
                     COLOR_YELLOW
@@ -183,7 +223,10 @@ pub fn draw_piano_roll(
             // Highlight Playhead position
             if sequencer.is_playing && sequencer.current_tick == tick {
                 // If there's already a note, overlay visual highlight
-                if sequencer.get_note_at(state.active_track_idx, pitch, tick).is_some() {
+                if sequencer
+                    .get_note_at(state.active_track_idx, pitch, tick)
+                    .is_some()
+                {
                     cell_style = cell_style.bg(COLOR_GREEN);
                 } else {
                     cell_style = cell_style.bg(COLOR_SURFACE1).fg(COLOR_GREEN).bold();
@@ -194,7 +237,8 @@ pub fn draw_piano_roll(
             }
 
             // Write character to screen buffer
-            f.buffer_mut().get_mut(draw_x, draw_y)
+            f.buffer_mut()
+                .get_mut(draw_x, draw_y)
                 .set_char(cell_char)
                 .set_style(cell_style);
         }
@@ -216,12 +260,12 @@ fn draw_keyboard_roll(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(COLOR_SURFACE0));
-    
+
     f.render_widget(kbd_block, area);
 
     for y_offset in 0..height {
         let draw_y = start_y + y_offset as u16;
-        let pitch = scroll_pitch + height as u8 - 1 - y_offset as u8;
+        let pitch = (scroll_pitch as i32 + height as i32 - 1 - y_offset as i32).clamp(0, 127) as u8;
         let note_name = pitch_to_name(pitch);
         let is_black = is_black_key(pitch);
 
@@ -239,23 +283,18 @@ fn draw_keyboard_roll(
         }
 
         let label = format!("{: ^6}", note_name);
-        
+
         // Write key label
         for (char_idx, c) in label.chars().enumerate() {
-            f.buffer_mut().get_mut(start_x + 1 + char_idx as u16, draw_y)
+            f.buffer_mut()
+                .get_mut(start_x + 1 + char_idx as u16, draw_y)
                 .set_char(c)
                 .set_style(style);
         }
     }
 }
 
-// Utility to convert MIDI pitch to string representation
-pub fn pitch_to_name(pitch: u8) -> String {
-    let oct = (pitch / 12) as i32 - 1;
-    let note_idx = pitch % 12;
-    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-    format!("{}{}", names[note_idx as usize], oct)
-}
+use crate::midi::pitch_to_name;
 
 pub fn is_black_key(pitch: u8) -> bool {
     let note_idx = pitch % 12;
