@@ -1,6 +1,6 @@
-use std::sync::{Arc, Mutex};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::synth::SynthEngine;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{Arc, Mutex};
 
 pub struct VisualizerBuffer {
     pub samples: Vec<f32>,
@@ -27,8 +27,8 @@ impl VisualizerBuffer {
         // Return samples in correct chronological order
         let mut ordered = vec![0.0; self.samples.len()];
         let len = self.samples.len();
-        for i in 0..len {
-            ordered[i] = self.samples[(self.write_ptr + i) % len];
+        for (i, item) in ordered.iter_mut().enumerate().take(len) {
+            *item = self.samples[(self.write_ptr + i) % len];
         }
         ordered
     }
@@ -50,7 +50,20 @@ impl AudioEngine {
         let config = device.default_output_config()?;
         let sample_rate = config.sample_rate().0 as f32;
 
+        let host_name = host.id().name().to_string();
+        let device_name = device.name().unwrap_or_else(|_| "Unknown".to_string());
+        let buffer_size_str = match config.config().buffer_size {
+            cpal::BufferSize::Default => "Default".to_string(),
+            cpal::BufferSize::Fixed(frames) => format!("{} frames", frames),
+        };
+
         let synth = Arc::new(Mutex::new(SynthEngine::new(sample_rate)));
+        if let Ok(mut synth_locked) = synth.lock() {
+            synth_locked.host_name = host_name;
+            synth_locked.device_name = device_name;
+            synth_locked.buffer_size = buffer_size_str;
+        }
+
         let visualizer_buf = Arc::new(Mutex::new(VisualizerBuffer::new(512)));
 
         let synth_clone = Arc::clone(&synth);
@@ -103,12 +116,21 @@ fn write_audio(
     synth: &Arc<Mutex<SynthEngine>>,
     vis_buf: &Arc<Mutex<VisualizerBuffer>>,
 ) {
-    let mut synth_locked = synth.lock().unwrap();
-    let mut vis_locked = vis_buf.lock().unwrap();
+    let mut synth_locked = match synth.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            for val in data.iter_mut() {
+                *val = 0.0;
+            }
+            return;
+        }
+    };
+    let mut vis_locked = vis_buf.try_lock().ok();
 
     for frame in data.chunks_mut(channels) {
         let (sample_l, sample_r) = synth_locked.process_next_sample();
-        
+
         if channels >= 2 {
             frame[0] = sample_l;
             frame[1] = sample_r;
@@ -120,8 +142,10 @@ fn write_audio(
             frame[0] = (sample_l + sample_r) * 0.5;
         }
 
-        // Push mono mix of synthesized audio to visualizer
-        vis_locked.push((sample_l + sample_r) * 0.5);
+        // Push mono mix of synthesized audio to visualizer if available
+        if let Some(ref mut vis) = vis_locked {
+            vis.push((sample_l + sample_r) * 0.5);
+        }
     }
 }
 
@@ -131,12 +155,21 @@ fn write_audio_i16(
     synth: &Arc<Mutex<SynthEngine>>,
     vis_buf: &Arc<Mutex<VisualizerBuffer>>,
 ) {
-    let mut synth_locked = synth.lock().unwrap();
-    let mut vis_locked = vis_buf.lock().unwrap();
+    let mut synth_locked = match synth.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            for val in data.iter_mut() {
+                *val = 0;
+            }
+            return;
+        }
+    };
+    let mut vis_locked = vis_buf.try_lock().ok();
 
     for frame in data.chunks_mut(channels) {
         let (sample_l, sample_r) = synth_locked.process_next_sample();
-        
+
         let out_l = (sample_l * i16::MAX as f32) as i16;
         let out_r = (sample_r * i16::MAX as f32) as i16;
 
@@ -150,7 +183,9 @@ fn write_audio_i16(
             frame[0] = (((sample_l + sample_r) * 0.5) * i16::MAX as f32) as i16;
         }
 
-        vis_locked.push((sample_l + sample_r) * 0.5);
+        if let Some(ref mut vis) = vis_locked {
+            vis.push((sample_l + sample_r) * 0.5);
+        }
     }
 }
 
@@ -160,12 +195,21 @@ fn write_audio_u16(
     synth: &Arc<Mutex<SynthEngine>>,
     vis_buf: &Arc<Mutex<VisualizerBuffer>>,
 ) {
-    let mut synth_locked = synth.lock().unwrap();
-    let mut vis_locked = vis_buf.lock().unwrap();
+    let mut synth_locked = match synth.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            for val in data.iter_mut() {
+                *val = u16::MAX / 2;
+            }
+            return;
+        }
+    };
+    let mut vis_locked = vis_buf.try_lock().ok();
 
     for frame in data.chunks_mut(channels) {
         let (sample_l, sample_r) = synth_locked.process_next_sample();
-        
+
         // Scale f32 [-1.0, 1.0] to u16 [0, u16::MAX]
         let out_l = (((sample_l + 1.0) * 0.5) * u16::MAX as f32) as u16;
         let out_r = (((sample_r + 1.0) * 0.5) * u16::MAX as f32) as u16;
@@ -181,6 +225,8 @@ fn write_audio_u16(
             frame[0] = (((mono + 1.0) * 0.5) * u16::MAX as f32) as u16;
         }
 
-        vis_locked.push((sample_l + sample_r) * 0.5);
+        if let Some(ref mut vis) = vis_locked {
+            vis.push((sample_l + sample_r) * 0.5);
+        }
     }
 }

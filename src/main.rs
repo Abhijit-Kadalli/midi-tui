@@ -1,21 +1,21 @@
-mod synth;
+mod app;
 mod audio;
+mod config;
 mod midi;
 mod sequencer;
-mod config;
+mod synth;
 mod ui;
-mod app;
 
-use std::io;
-use std::time::{Duration, Instant};
-use crossterm::{
-    event::{self, Event, DisableMouseCapture, EnableMouseCapture},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::prelude::*;
 use crate::app::App;
 use crate::ui::draw_main_ui;
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::prelude::*;
+use std::io;
+use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Setup terminal
@@ -34,47 +34,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         original_hook(panic_info);
     }));
 
-    // Create App state
-    let mut app = match App::new() {
-        Ok(a) => a,
+    let run_result = run(&mut terminal);
+
+    // Restore terminal
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    );
+    let _ = terminal.show_cursor();
+
+    match run_result {
+        Ok(_) => Ok(()),
         Err(e) => {
-            // Teardown terminal before printing error
-            disable_raw_mode()?;
-            execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
-            eprintln!("Initialization Error: {:?}", e);
-            return Ok(());
+            eprintln!("Application Error: {:?}", e);
+            std::process::exit(1);
         }
-    };
+    }
+}
+
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Create App state
+    let mut app = App::new()?;
 
     let mut last_tick = Instant::now();
     let mut last_seq_tick = Instant::now();
     let render_interval = Duration::from_millis(16); // ~60 FPS update rate
 
-    loop {
-        // Compute active grid layout dimensions for mouse events
-        let size = terminal.size()?;
-        
-        // Vertical layout splits: Header (3), Body (Min 10), Footer (10)
-        let main_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(10),
-                Constraint::Length(10),
-            ])
-            .split(size);
-
-        let body_area = main_chunks[1];
-        
-        // Horizontal layout splits inside Piano Roll: Keyboard (8), Grid (Min 20)
-        let grid_area = Rect {
-            x: body_area.x + 8,
-            y: body_area.y,
-            width: body_area.width.saturating_sub(8),
-            height: body_area.height,
-        };
-        app.grid_rendered_area = grid_area;
-
+    'main_loop: loop {
         // Render main TUI Frame
         terminal.draw(|f| {
             draw_main_ui(
@@ -98,14 +88,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.sequencer.is_playing {
             let seq_tick_duration = app.sequencer.tick_duration();
             let elapsed = last_seq_tick.elapsed();
-            
+
             if elapsed >= seq_tick_duration {
                 // Multi-ticking if thread slept too long to prevent latency drag
                 let ticks_to_advance = (elapsed.as_micros() / seq_tick_duration.as_micros()) as u32;
-                for _ in 0..ticks_to_advance.min(4) { // limit multi-ticks
+                let ticks_run = ticks_to_advance.min(4);
+                for _ in 0..ticks_run {
                     app.sequencer.advance_tick(&app.audio_engine.synth);
                 }
-                last_seq_tick = Instant::now();
+                // Carry over the remainder to prevent tempo drift (H1)
+                last_seq_tick += seq_tick_duration * ticks_run;
+                // Resync if the scheduler lags too far behind
+                if last_seq_tick.elapsed() > seq_tick_duration * 2 {
+                    last_seq_tick = Instant::now();
+                }
             }
         } else {
             // Keep playback timer sync updated
@@ -114,9 +110,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // 2. Process real-time live recording input queues
         app.process_recording_events();
-        
+
         // 3. Process active virtual QWERTY keys hold/release debounce ticks
         app.tick_virtual_keys();
+
+        // Check MIDI connection status periodically
+        app.update_midi_connection();
+
+        // Clear any deferred dead voices to run their destructors on the main thread
+        app.clear_dead_voices();
 
         // 4. Process asynchronous terminal keyboard/mouse inputs
         let timeout = render_interval
@@ -124,31 +126,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(Duration::from_millis(1));
 
         if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    // Trigger key presses, if it returns true, request exit
-                    if app.trigger_key_press(key) {
-                        break;
+            let mut first = true;
+            while first || event::poll(Duration::ZERO)? {
+                first = false;
+                match event::read()? {
+                    Event::Key(key) => {
+                        // Trigger key presses, if it returns true, request exit
+                        if app.trigger_key_press(key) {
+                            break 'main_loop;
+                        }
                     }
+                    Event::Mouse(mouse) => {
+                        app.handle_mouse_click(mouse);
+                    }
+                    _ => {}
                 }
-                Event::Mouse(mouse) => {
-                    app.handle_mouse_click(mouse);
-                }
-                _ => {}
             }
         }
 
         last_tick = Instant::now();
     }
-
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
 
     Ok(())
 }

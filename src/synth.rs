@@ -1,6 +1,6 @@
-use std::f32::consts::PI;
-use serde::{Serialize, Deserialize};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::f32::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Waveform {
@@ -22,10 +22,10 @@ pub enum InstrumentType {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AdsrConfig {
-    pub attack: f32,   // seconds
-    pub decay: f32,    // seconds
-    pub sustain: f32,  // level (0.0 - 1.0)
-    pub release: f32,  // seconds
+    pub attack: f32,  // seconds
+    pub decay: f32,   // seconds
+    pub sustain: f32, // level (0.0 - 1.0)
+    pub release: f32, // seconds
 }
 
 impl Default for AdsrConfig {
@@ -112,13 +112,21 @@ impl AdsrEnvelope {
             EnvelopeState::Decay => {
                 if self.config.decay <= 0.0 {
                     self.current_value = self.config.sustain;
-                    self.state = EnvelopeState::Sustain;
+                    if self.config.sustain <= 1e-4 {
+                        self.state = EnvelopeState::Idle;
+                    } else {
+                        self.state = EnvelopeState::Sustain;
+                    }
                     self.time_in_state = 0.0;
                 } else {
                     let progress = self.time_in_state / self.config.decay;
                     if progress >= 1.0 {
                         self.current_value = self.config.sustain;
-                        self.state = EnvelopeState::Sustain;
+                        if self.config.sustain <= 1e-4 {
+                            self.state = EnvelopeState::Idle;
+                        } else {
+                            self.state = EnvelopeState::Sustain;
+                        }
                         self.time_in_state = 0.0;
                     } else {
                         self.current_value = 1.0 - (1.0 - self.config.sustain) * progress;
@@ -156,6 +164,9 @@ pub struct LowPassFilter {
     pub cutoff: f32,
     pub resonance: f32,
     pub sample_rate: f32,
+    pub target_cutoff: f32,
+    pub target_resonance: f32,
+    pub smooth_counter: usize,
     // Coefficients
     a1: f32,
     a2: f32,
@@ -174,7 +185,10 @@ impl LowPassFilter {
         let mut filter = Self {
             cutoff: cutoff.clamp(20.0, sample_rate / 2.1),
             resonance: resonance.clamp(0.01, 10.0),
+            target_cutoff: cutoff.clamp(20.0, sample_rate / 2.1),
+            target_resonance: resonance.clamp(0.01, 10.0),
             sample_rate,
+            smooth_counter: 0,
             ..Default::default()
         };
         filter.calculate_coefficients();
@@ -182,9 +196,8 @@ impl LowPassFilter {
     }
 
     pub fn update(&mut self, cutoff: f32, resonance: f32) {
-        self.cutoff = cutoff.clamp(20.0, self.sample_rate / 2.1);
-        self.resonance = resonance.clamp(0.01, 10.0);
-        self.calculate_coefficients();
+        self.target_cutoff = cutoff.clamp(20.0, self.sample_rate / 2.1);
+        self.target_resonance = resonance.clamp(0.01, 10.0);
     }
 
     fn calculate_coefficients(&mut self) {
@@ -202,7 +215,38 @@ impl LowPassFilter {
     }
 
     pub fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.smooth_counter += 1;
+        if self.smooth_counter >= 32 {
+            self.smooth_counter = 0;
+            if (self.cutoff - self.target_cutoff).abs() > 0.01
+                || (self.resonance - self.target_resonance).abs() > 0.01
+            {
+                self.cutoff = self.cutoff * 0.9 + self.target_cutoff * 0.1;
+                self.resonance = self.resonance * 0.9 + self.target_resonance * 0.1;
+                self.calculate_coefficients();
+            }
+        }
+
+        let mut y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+
+        // Flush denormals to zero to prevent CPU spikes in decay tails
+        if y.abs() < 1e-15 {
+            y = 0.0;
+        }
+        if self.x1.abs() < 1e-15 {
+            self.x1 = 0.0;
+        }
+        if self.x2.abs() < 1e-15 {
+            self.x2 = 0.0;
+        }
+        if self.y1.abs() < 1e-15 {
+            self.y1 = 0.0;
+        }
+        if self.y2.abs() < 1e-15 {
+            self.y2 = 0.0;
+        }
 
         self.x2 = self.x1;
         self.x1 = x;
@@ -220,7 +264,9 @@ pub struct Voice {
     pub velocity: f32,
     pub phase: f32,
     pub phase_step: f32,
-    
+    pub multi_phases: [f32; 8],
+    pub noise_state: u32,
+
     // FM synth modulator properties
     pub fm_phase: f32,
     pub fm_phase_step: f32,
@@ -234,7 +280,10 @@ pub struct Voice {
 
     // Drum synthesizer properties
     pub drum_type: Option<DrumType>,
-    pub drum_ticks: usize,
+    pub drum_pitch_decay: f32,
+    pub drum_click_env: f32,
+    pub drum_amp_env: f32,
+    pub drum_noise_env: f32,
 
     pub envelope: AdsrEnvelope,
     pub instrument_type: InstrumentType,
@@ -269,7 +318,7 @@ impl Voice {
 
         // Karplus-Strong string pluck initialization
         let plucked_buffer = if instrument_type == InstrumentType::Plucked {
-            let buffer_size = (sample_rate / freq).round() as usize;
+            let buffer_size = ((sample_rate / freq) - 0.5).round().max(2.0) as usize;
             let mut rng = rand::thread_rng();
             let mut buf = vec![0.0; buffer_size];
             for val in buf.iter_mut() {
@@ -306,12 +355,16 @@ impl Voice {
         let mut envelope = AdsrEnvelope::new(adsr_config, sample_rate);
         envelope.trigger_on();
 
+        let noise_state: u32 = rand::random();
+
         Self {
             track_idx,
             note,
             velocity,
             phase: 0.0,
             phase_step,
+            multi_phases: [0.0; 8],
+            noise_state,
             fm_phase: 0.0,
             fm_phase_step,
             fm_index,
@@ -320,7 +373,10 @@ impl Voice {
             plucked_ptr: 0,
             plucked_last_value: 0.0,
             drum_type,
-            drum_ticks: 0,
+            drum_pitch_decay: 1.0,
+            drum_click_env: 1.0,
+            drum_amp_env: 1.0,
+            drum_noise_env: 1.0,
             envelope,
             instrument_type,
             subtractive_waveform,
@@ -329,6 +385,18 @@ impl Voice {
 
     pub fn trigger_off(&mut self) {
         self.envelope.trigger_off();
+    }
+
+    fn next_noise(&mut self) -> f32 {
+        let mut x = self.noise_state;
+        if x == 0 {
+            x = 1;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.noise_state = x;
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
     pub fn tick(&mut self) -> f32 {
@@ -349,17 +417,36 @@ impl Voice {
         raw_sample * env_amp * self.velocity
     }
 
+    fn poly_blep(t: f32, dt: f32) -> f32 {
+        if t < dt {
+            let t = t / dt;
+            t + t - t * t - 1.0
+        } else if t > 1.0 - dt {
+            let t = (t - 1.0) / dt;
+            t + t + t * t + 1.0
+        } else {
+            0.0
+        }
+    }
+
     fn tick_subtractive(&mut self) -> f32 {
         let sample = match self.subtractive_waveform {
             Waveform::Sine => self.phase.sin(),
             Waveform::Square => {
-                if self.phase < PI {
-                    1.0
-                } else {
-                    -1.0
-                }
+                let p = self.phase / (2.0 * PI);
+                let dt = self.phase_step / (2.0 * PI);
+                let mut val = if self.phase < PI { 1.0 } else { -1.0 };
+                val -= Self::poly_blep(p, dt);
+                val += Self::poly_blep((p + 0.5) % 1.0, dt);
+                val
             }
-            Waveform::Saw => 2.0 * (self.phase / (2.0 * PI)) - 1.0,
+            Waveform::Saw => {
+                let p = self.phase / (2.0 * PI);
+                let dt = self.phase_step / (2.0 * PI);
+                let mut val = 2.0 * p - 1.0;
+                val -= Self::poly_blep(p, dt);
+                val
+            }
             Waveform::Triangle => {
                 let norm = self.phase / (2.0 * PI);
                 2.0 * (2.0 * norm - 1.0).abs() - 1.0
@@ -392,7 +479,10 @@ impl Voice {
 
         // Lowpass feedback filter (averaged with last sample)
         let decay = 0.995; // feedback decay coefficient
-        let next_val = 0.5 * (val + self.plucked_last_value) * decay;
+        let mut next_val = 0.5 * (val + self.plucked_last_value) * decay;
+        if next_val.abs() < 1e-15 {
+            next_val = 0.0;
+        }
 
         self.plucked_buffer[ptr] = next_val;
         self.plucked_last_value = val;
@@ -403,87 +493,80 @@ impl Voice {
 
     fn tick_drum(&mut self) -> f32 {
         let sample_rate = self.envelope.sample_rate;
-        let t = self.drum_ticks as f32 / sample_rate;
-        self.drum_ticks += 1;
-
         let drum_type = match self.drum_type {
-            Some(dt) => dt,
+            Some(t) => t,
             None => return 0.0,
         };
 
         match drum_type {
             DrumType::Kick => {
                 // Rapid pitch sweep: starts at 180Hz and sweeps down to 48Hz very fast
-                let pitch_decay = (-45.0 * t).exp();
-                let kick_freq = 48.0 + (180.0 - 48.0) * pitch_decay;
-                
+                let kick_freq = 48.0 + (180.0 - 48.0) * self.drum_pitch_decay;
+                self.drum_pitch_decay *= (-45.0 / sample_rate).exp();
+
                 let step = kick_freq * 2.0 * PI / sample_rate;
                 self.phase = (self.phase + step) % (2.0 * PI);
-                
+
                 // Fundamental sine wave body
                 let body = self.phase.sin();
-                
+
                 // Attack click: short transient burst of noise
-                let click_env = (-120.0 * t).exp();
-                let click = if click_env > 0.01 {
-                    let mut rng = rand::thread_rng();
-                    rng.gen_range(-1.0..1.0) * click_env * 0.25
+                let click = if self.drum_click_env > 0.01 {
+                    self.next_noise() * self.drum_click_env * 0.25
                 } else {
                     0.0
                 };
+                self.drum_click_env *= (-120.0 / sample_rate).exp();
 
-                let amp_env = (-8.0 * t).exp();
-                let raw_kick = (body + click) * amp_env;
-                
+                let raw_kick = (body + click) * self.drum_amp_env;
+                self.drum_amp_env *= (-8.0 / sample_rate).exp();
+
                 // Apply warm saturation (soft-clipping) for a thick, premium analog thump!
                 raw_kick.tanh() * 1.2
             }
             DrumType::Snare => {
                 // Head tone: sweeps from 180Hz to 120Hz
-                let pitch_decay = (-35.0 * t).exp();
-                let snare_freq = 120.0 + (180.0 - 120.0) * pitch_decay;
-                
+                let snare_freq = 120.0 + (180.0 - 120.0) * self.drum_pitch_decay;
+                self.drum_pitch_decay *= (-35.0 / sample_rate).exp();
+
                 let step = snare_freq * 2.0 * PI / sample_rate;
                 self.phase = (self.phase + step) % (2.0 * PI);
-                
-                let tone_env = (-15.0 * t).exp();
-                let tone = self.phase.sin() * tone_env * 0.35;
 
-                // Snare wires (High-passed noise to remove low rumble and make it crisp and snappy)
-                let noise_env = (-7.0 * t).exp();
-                if noise_env > 0.001 {
-                    let mut rng = rand::thread_rng();
-                    let raw_noise = rng.gen_range(-1.0..1.0);
+                let tone = self.phase.sin() * self.drum_amp_env * 0.35;
+                self.drum_amp_env *= (-15.0 / sample_rate).exp();
+
+                // Snare wires
+                if self.drum_noise_env > 0.001 {
+                    let raw_noise = self.next_noise();
                     let hp_noise = raw_noise - self.plucked_last_value;
                     self.plucked_last_value = raw_noise;
-                    
-                    let noise = hp_noise * noise_env * 0.45;
+
+                    let noise = hp_noise * self.drum_noise_env * 0.45;
+                    self.drum_noise_env *= (-7.0 / sample_rate).exp();
                     (tone + noise).tanh() * 1.0
                 } else {
+                    self.drum_noise_env *= (-7.0 / sample_rate).exp();
                     tone.tanh() * 1.0
                 }
             }
             DrumType::HiHat => {
                 // Short, snappy envelope for a clean closed hat
-                let hat_env = (-65.0 * t).exp();
-                if hat_env < 0.001 {
+                if self.drum_amp_env < 0.001 {
                     return 0.0;
                 }
 
-                let mut rng = rand::thread_rng();
-                let raw_noise = rng.gen_range(-1.0..1.0);
-
-                // High-pass filter (difference) to keep only the crisp high-frequencies
+                let raw_noise = self.next_noise();
                 let hp_noise = raw_noise - self.plucked_last_value;
                 self.plucked_last_value = raw_noise;
 
                 // Emulate metallic resonance by mixing a high-frequency component
-                let metal_freq = 8000.0;
-                let step = metal_freq * 2.0 * PI / sample_rate;
+                let step = 8000.0 * 2.0 * PI / sample_rate;
                 self.phase = (self.phase + step) % (2.0 * PI);
                 let metallic_component = self.phase.sin() * 0.2;
 
-                ((hp_noise + metallic_component) * hat_env * 0.65).tanh()
+                let sample = ((hp_noise + metallic_component) * self.drum_amp_env * 0.65).tanh();
+                self.drum_amp_env *= (-65.0 / sample_rate).exp();
+                sample
             }
         }
     }
@@ -492,8 +575,7 @@ impl Voice {
         // Accumulate up to 6 harmonics: 1st (fundamental), 2nd, 3rd, 4th, 5th, 6th
         let mut sample = 0.0;
         let amp = 0.4;
-        let phase_base = self.phase;
-        
+
         // fm_ratio will act as custom harmonic spacing (default scale)
         // fm_index will act as richness decay morphing (between 0.0 and 20.0)
         // High index: slow harmonic roll-off (bright organ/bell)
@@ -501,8 +583,12 @@ impl Voice {
         let decay_exponent = 1.8 - (self.fm_index * 0.06).clamp(0.0, 1.5);
         let harmonic_count = 6;
         for i in 1..=harmonic_count {
-            let harmonic_scale = i as f32 * self.fm_ratio * 0.5; // custom scale spacing
-            let h_phase = (phase_base * harmonic_scale) % (2.0 * PI);
+            let osc_step = self.phase_step * (i as f32) * self.fm_ratio;
+            if osc_step >= PI {
+                continue;
+            }
+            self.multi_phases[i - 1] = (self.multi_phases[i - 1] + osc_step) % (2.0 * PI);
+            let h_phase = self.multi_phases[i - 1];
             let harmonic_amp = amp / (i as f32).powf(decay_exponent);
             sample += h_phase.sin() * harmonic_amp;
         }
@@ -520,6 +606,9 @@ impl Voice {
         let mut sample = 0.0;
 
         for i in 0..num_oscillators {
+            if i >= 8 {
+                break;
+            }
             let coeff = if num_oscillators > 1 {
                 (i as f32 / (num_oscillators - 1) as f32) - 0.5
             } else {
@@ -527,7 +616,9 @@ impl Voice {
             };
 
             // Calculate individual phase step scale
-            let osc_phase = (self.phase * (1.0 + coeff * detune)) % (2.0 * PI);
+            let osc_step = self.phase_step * (1.0 + coeff * detune);
+            self.multi_phases[i] = (self.multi_phases[i] + osc_step) % (2.0 * PI);
+            let osc_phase = self.multi_phases[i];
             let osc_saw = 2.0 * (osc_phase / (2.0 * PI)) - 1.0;
             sample += osc_saw;
         }
@@ -546,8 +637,8 @@ pub struct InstrumentConfig {
     pub adsr: AdsrConfig,
     pub fm_ratio: f32,
     pub fm_index: f32,
-    pub volume: f32,  // 0.0 - 1.0
-    pub pan: f32,     // -1.0 (L) to 1.0 (R)
+    pub volume: f32, // 0.0 - 1.0
+    pub pan: f32,    // -1.0 (L) to 1.0 (R)
     pub mute: bool,
     pub solo: bool,
 }
@@ -612,11 +703,11 @@ impl InstrumentConfig {
 pub struct SynthEngine {
     pub voices: Vec<Voice>,
     pub sample_rate: f32,
-    
+
     // Stereo Feedback Delay
     pub delay_enabled: bool,
-    pub delay_time: f32,       // seconds
-    pub delay_feedback: f32,   // 0.0 - 0.95
+    pub delay_time: f32,     // seconds
+    pub delay_feedback: f32, // 0.0 - 0.95
     pub delay_buffer_l: Vec<f32>,
     pub delay_buffer_r: Vec<f32>,
     pub delay_ptr: usize,
@@ -630,6 +721,19 @@ pub struct SynthEngine {
 
     // Instrument configurations for the 4 tracks
     pub instruments: Vec<InstrumentConfig>,
+
+    // Audio metadata for UI device manager
+    pub host_name: String,
+    pub device_name: String,
+    pub buffer_size: String,
+
+    // Defer voice drop to avoid heap deallocation inside callback
+    pub dead_voices: Vec<Voice>,
+
+    // Delay parameter smoothing
+    pub current_delay_samples: usize,
+    pub prev_delay_samples: usize,
+    pub delay_crossfade_counter: usize,
 }
 
 impl SynthEngine {
@@ -638,28 +742,36 @@ impl SynthEngine {
         let max_delay_samples = (sample_rate * 2.0) as usize;
 
         // Tracks: Track 1 (Lead), Track 2 (Bass), Track 3 (Pads), Track 4 (Drums)
-        let instruments = vec![
-            InstrumentConfig::new("Lead Synth", InstrumentType::Subtractive),
-            InstrumentConfig::new("FM Pluck", InstrumentType::Fm),
-            InstrumentConfig::new("Harp/Guitar", InstrumentType::Plucked),
-            InstrumentConfig::new("Drum Synth", InstrumentType::Drum),
-        ];
+        let lead_inst = InstrumentConfig::new("Lead Synth", InstrumentType::Subtractive);
+        let bass_inst = InstrumentConfig::new("FM Pluck", InstrumentType::Fm);
+        let pads_inst = InstrumentConfig::new("Harp/Guitar", InstrumentType::Plucked);
+        let drums_inst = InstrumentConfig::new("Drum Synth", InstrumentType::Drum);
+        let instruments = vec![lead_inst, bass_inst, pads_inst, drums_inst];
+
+        let default_delay_samples = (0.35 * sample_rate).round() as usize;
 
         Self {
             voices: Vec::new(),
             sample_rate,
             delay_enabled: true,
-            delay_time: 0.3,
-            delay_feedback: 0.35,
+            delay_time: 0.35,
+            delay_feedback: 0.45,
             delay_buffer_l: vec![0.0; max_delay_samples],
             delay_buffer_r: vec![0.0; max_delay_samples],
             delay_ptr: 0,
             filter_enabled: true,
-            filter_cutoff: 2000.0,
+            filter_cutoff: 4000.0,
             filter_resonance: 1.0,
-            filter_l: LowPassFilter::new(2000.0, 1.0, sample_rate),
-            filter_r: LowPassFilter::new(2000.0, 1.0, sample_rate),
+            filter_l: LowPassFilter::new(4000.0, 1.0, sample_rate),
+            filter_r: LowPassFilter::new(4000.0, 1.0, sample_rate),
             instruments,
+            host_name: "Unknown".to_string(),
+            device_name: "Unknown".to_string(),
+            buffer_size: "Unknown".to_string(),
+            dead_voices: Vec::with_capacity(64),
+            current_delay_samples: default_delay_samples,
+            prev_delay_samples: default_delay_samples,
+            delay_crossfade_counter: 0,
         }
     }
 
@@ -671,11 +783,41 @@ impl SynthEngine {
         // Clean any existing voice playing the exact same note on this track
         self.note_off(track_idx, note);
 
+        // H5: Polyphony cap & voice stealing (max 32 voices)
+        if self.voices.len() >= 32 {
+            let mut steal_idx = None;
+            let mut min_val = f32::MAX;
+            let mut found_release = false;
+
+            for (idx, voice) in self.voices.iter().enumerate() {
+                let is_release = match voice.envelope.state {
+                    EnvelopeState::Release => true,
+                    _ => false,
+                };
+                let val = voice.envelope.current_value;
+
+                if is_release {
+                    if !found_release || val < min_val {
+                        found_release = true;
+                        min_val = val;
+                        steal_idx = Some(idx);
+                    }
+                } else if !found_release && val < min_val {
+                    min_val = val;
+                    steal_idx = Some(idx);
+                }
+            }
+
+            if let Some(idx) = steal_idx {
+                self.voices.remove(idx);
+            }
+        }
+
         let inst = &self.instruments[track_idx];
         let voice = Voice::new(
             track_idx,
             note,
-            velocity * inst.volume,
+            velocity, // L6: Do not bake track volume here; mix it dynamically per sample
             inst.inst_type,
             inst.waveform,
             inst.adsr,
@@ -687,10 +829,10 @@ impl SynthEngine {
         self.voices.push(voice);
     }
 
-    pub fn note_off(&mut self, _track_idx: usize, note: u8) {
+    pub fn note_off(&mut self, track_idx: usize, note: u8) {
         // Set all matching note voices to release state
         for voice in self.voices.iter_mut() {
-            if voice.note == note {
+            if voice.track_idx == track_idx && voice.note == note {
                 voice.trigger_off();
             }
         }
@@ -728,45 +870,45 @@ impl SynthEngine {
         // Is there any solo track?
         let has_solo = self.instruments.iter().any(|inst| inst.solo);
 
-        // Mix all active voices
-        // To route voices to their respective track, we match voice's settings
-        // Wait, standard midi voice is triggered per track, so when creating a voice
-        // let's record which track it belongs to. In Voice struct let's make track_idx optional,
-        // or we can search voices. Let's add a track_idx field to Voice!
-        // Oh wait, we didn't add track_idx to Voice, but we can easily filter them or update our Voice struct.
-        // Actually, we can check matching types or simply let all voices mix.
-        // To be accurate, let's edit the process loop or we can add track_idx to voice.
-        // Let's modify Voice to have a `track_idx` field so the mixer knows what volume/pan/mute/solo to apply!
-        
-        let mut active_voices = std::mem::take(&mut self.voices);
-        for voice in active_voices.iter_mut() {
-            let track_idx = voice.track_idx;
-            if track_idx >= self.instruments.len() {
-                continue;
+        // Mix all active voices using swap_remove and push to dead_voices to avoid heap deallocations in the audio callback [C2]
+        // L6: Multiply by inst.volume dynamically here so changes are real-time responsive
+        let mut i = 0;
+        while i < self.voices.len() {
+            let mut is_idle = false;
+            {
+                let voice = &mut self.voices[i];
+                let track_idx = voice.track_idx;
+                if track_idx < self.instruments.len() {
+                    let inst = &self.instruments[track_idx];
+                    let sample = voice.tick() * inst.volume;
+                    let should_play = if has_solo {
+                        inst.solo && !inst.mute
+                    } else {
+                        !inst.mute
+                    };
+
+                    if should_play {
+                        let p = ((inst.pan + 1.0) / 2.0).clamp(0.0, 1.0);
+                        let pan_l = (1.0 - p).sqrt();
+                        let pan_r = p.sqrt();
+                        mix_l += sample * pan_l;
+                        mix_r += sample * pan_r;
+                    }
+                }
+                if voice.envelope.is_idle() {
+                    is_idle = true;
+                }
             }
-            let inst = &self.instruments[track_idx];
 
-            let sample = voice.tick();
-
-            // Apply Track volume, Mute, Solo
-            let should_play = if has_solo {
-                inst.solo && !inst.mute
+            if is_idle {
+                let dead_voice = self.voices.swap_remove(i);
+                if self.dead_voices.len() < self.dead_voices.capacity() {
+                    self.dead_voices.push(dead_voice);
+                }
             } else {
-                !inst.mute
-            };
-
-            if should_play {
-                // Apply stereo panning: pan is -1.0 (L) to 1.0 (R)
-                let pan_r = (inst.pan + 1.0) / 2.0;
-                let pan_l = 1.0 - pan_r;
-
-                mix_l += sample * pan_l;
-                mix_r += sample * pan_r;
+                i += 1;
             }
         }
-
-        // Restore voices that are still active (not idle)
-        self.voices = active_voices.into_iter().filter(|v| !v.envelope.is_idle()).collect();
 
         // 1. Resonant Lowpass Filter Effect
         if self.filter_enabled {
@@ -774,19 +916,72 @@ impl SynthEngine {
             mix_r = self.filter_r.process(mix_r);
         }
 
-        // 2. Stereo Feedback Delay Effect
-        if self.delay_enabled {
-            let delay_samples = (self.delay_time * self.sample_rate).round() as usize;
-            let delay_size = self.delay_buffer_l.len();
-            
-            if delay_samples > 0 {
-                let read_idx = (self.delay_ptr + delay_size - delay_samples) % delay_size;
-                let delayed_l = self.delay_buffer_l[read_idx];
-                let delayed_r = self.delay_buffer_r[read_idx];
+        // H4: Check for finiteness and soft-clip values before feeding into the delay buffer
+        if !mix_l.is_finite() {
+            mix_l = 0.0;
+        }
+        if !mix_r.is_finite() {
+            mix_r = 0.0;
+        }
 
-                // Write feedback to delay buffer (mix dry input and feedback)
-                self.delay_buffer_l[self.delay_ptr] = mix_l + delayed_r * self.delay_feedback; // Ping-pong delay!
-                self.delay_buffer_r[self.delay_ptr] = mix_r + delayed_l * self.delay_feedback;
+        // Soft-clipping to prevent hard digital clipping
+        mix_l = mix_l.clamp(-1.5, 1.5).tanh();
+        mix_r = mix_r.clamp(-1.5, 1.5).tanh();
+
+        // 2. Stereo Feedback Delay Effect with Parameter Crossfading (M5)
+        if self.delay_enabled {
+            let target_delay_samples = (self.delay_time * self.sample_rate).round() as usize;
+            let delay_size = self.delay_buffer_l.len();
+
+            if self.current_delay_samples != target_delay_samples {
+                if self.delay_crossfade_counter == 0 {
+                    self.prev_delay_samples = self.current_delay_samples;
+                    self.delay_crossfade_counter = 256; // 256 sample window
+                }
+                self.current_delay_samples = target_delay_samples;
+            }
+
+            if self.current_delay_samples > 0 || self.prev_delay_samples > 0 {
+                let (mut delayed_l, mut delayed_r) = if self.delay_crossfade_counter > 0 {
+                    let weight = (256 - self.delay_crossfade_counter) as f32 / 256.0;
+                    self.delay_crossfade_counter -= 1;
+
+                    let read_idx_curr =
+                        (self.delay_ptr + delay_size - self.current_delay_samples) % delay_size;
+                    let read_idx_prev =
+                        (self.delay_ptr + delay_size - self.prev_delay_samples) % delay_size;
+
+                    let curr_l = self.delay_buffer_l[read_idx_curr];
+                    let curr_r = self.delay_buffer_r[read_idx_curr];
+                    let prev_l = self.delay_buffer_l[read_idx_prev];
+                    let prev_r = self.delay_buffer_r[read_idx_prev];
+
+                    (
+                        prev_l * (1.0 - weight) + curr_l * weight,
+                        prev_r * (1.0 - weight) + curr_r * weight,
+                    )
+                } else {
+                    let read_idx =
+                        (self.delay_ptr + delay_size - self.current_delay_samples) % delay_size;
+                    (self.delay_buffer_l[read_idx], self.delay_buffer_r[read_idx])
+                };
+
+                // Flush denormals
+                if delayed_l.abs() < 1e-15 {
+                    delayed_l = 0.0;
+                }
+                if delayed_r.abs() < 1e-15 {
+                    delayed_r = 0.0;
+                }
+
+                // Write feedback to delay buffer (mix dry input and feedback) and clamp to stabilize feedback
+                let input_l = mix_l + (delayed_r * self.delay_feedback).clamp(-1.0, 1.0);
+                let input_r = mix_r + (delayed_l * self.delay_feedback).clamp(-1.0, 1.0);
+
+                self.delay_buffer_l[self.delay_ptr] =
+                    if input_l.abs() < 1e-15 { 0.0 } else { input_l };
+                self.delay_buffer_r[self.delay_ptr] =
+                    if input_r.abs() < 1e-15 { 0.0 } else { input_r };
 
                 self.delay_ptr = (self.delay_ptr + 1) % delay_size;
 
@@ -794,6 +989,16 @@ impl SynthEngine {
                 mix_l += delayed_l * 0.4;
                 mix_r += delayed_r * 0.4;
             }
+        }
+
+        // Final output hard clamp & finite check
+        mix_l = mix_l.clamp(-1.0, 1.0);
+        mix_r = mix_r.clamp(-1.0, 1.0);
+        if !mix_l.is_finite() {
+            mix_l = 0.0;
+        }
+        if !mix_r.is_finite() {
+            mix_r = 0.0;
         }
 
         (mix_l, mix_r)
@@ -842,8 +1047,8 @@ mod tests {
     fn test_synth_engine_new() {
         let engine = SynthEngine::new(44100.0);
         assert_eq!(engine.sample_rate, 44100.0);
-        assert_eq!(engine.delay_enabled, true);
-        assert_eq!(engine.filter_enabled, true);
+        assert!(engine.delay_enabled);
+        assert!(engine.filter_enabled);
         assert_eq!(engine.instruments.len(), 4);
         assert_eq!(engine.instruments[0].name, "Lead Synth");
     }
@@ -851,7 +1056,7 @@ mod tests {
     #[test]
     fn test_voice_allocator() {
         let mut engine = SynthEngine::new(44100.0);
-        
+
         // Ensure no active voices initially
         assert_eq!(engine.voices.len(), 0);
 
@@ -865,6 +1070,116 @@ mod tests {
         engine.note_off(0, 60);
         // Note: the voice will transition to Release phase, so it is still active until released!
         assert_eq!(engine.voices.len(), 1);
-        assert_eq!(engine.voices[0].envelope.state, EnvelopeState::Release);
+        assert!(env_state_eq(
+            engine.voices[0].envelope.state,
+            EnvelopeState::Release
+        ));
+    }
+
+    // Helper to compare EnvelopeState as it doesn't derive PartialEq
+    fn env_state_eq(a: EnvelopeState, b: EnvelopeState) -> bool {
+        match (a, b) {
+            (EnvelopeState::Idle, EnvelopeState::Idle) => true,
+            (EnvelopeState::Attack, EnvelopeState::Attack) => true,
+            (EnvelopeState::Decay, EnvelopeState::Decay) => true,
+            (EnvelopeState::Sustain, EnvelopeState::Sustain) => true,
+            (EnvelopeState::Release, EnvelopeState::Release) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn test_note_off_track_scoping() {
+        let mut engine = SynthEngine::new(44100.0);
+
+        // Trigger note 60 on Track 0 and Track 1
+        engine.note_on(0, 60, 0.8);
+        engine.note_on(1, 60, 0.8);
+        assert_eq!(engine.voices.len(), 2);
+
+        // Turn off note 60 on Track 0
+        engine.note_off(0, 60);
+
+        // Verify that voice for Track 0 is in Release, but Track 1 voice is still in Attack/Decay/Sustain
+        let v0 = engine.voices.iter().find(|v| v.track_idx == 0).unwrap();
+        let v1 = engine.voices.iter().find(|v| v.track_idx == 1).unwrap();
+        assert!(env_state_eq(v0.envelope.state, EnvelopeState::Release));
+        assert!(!env_state_eq(v1.envelope.state, EnvelopeState::Release));
+    }
+
+    #[test]
+    fn test_constant_power_panning() {
+        // Center pan
+        {
+            let mut engine = SynthEngine::new(44100.0);
+            engine.instruments[0].pan = 0.0;
+            engine.note_on(0, 60, 1.0);
+            let mut l_center = 0.0;
+            let mut r_center = 0.0;
+            for _ in 0..10 {
+                let (l, r) = engine.process_next_sample();
+                l_center += l;
+                r_center += r;
+            }
+            assert!(l_center.abs() > 1e-5);
+            assert!((l_center - r_center).abs() < 1e-5);
+        }
+
+        // Left pan
+        {
+            let mut engine = SynthEngine::new(44100.0);
+            engine.instruments[0].pan = -1.0;
+            engine.note_on(0, 60, 1.0);
+            let mut l_left = 0.0;
+            let mut r_left = 0.0;
+            for _ in 0..10 {
+                let (l, r) = engine.process_next_sample();
+                l_left += l;
+                r_left += r;
+            }
+            assert!(l_left.abs() > 1e-5);
+            assert_eq!(r_left, 0.0);
+        }
+
+        // Right pan
+        {
+            let mut engine = SynthEngine::new(44100.0);
+            engine.instruments[0].pan = 1.0;
+            engine.note_on(0, 60, 1.0);
+            let mut l_right = 0.0;
+            let mut r_right = 0.0;
+            for _ in 0..10 {
+                let (l, r) = engine.process_next_sample();
+                l_right += l;
+                r_right += r;
+            }
+            assert_eq!(l_right, 0.0);
+            assert!(r_right.abs() > 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_polyblep_oscillators() {
+        let mut voice_saw = Voice::new(
+            0,
+            60,
+            1.0,
+            InstrumentType::Subtractive,
+            Waveform::Saw,
+            AdsrConfig {
+                attack: 0.0,
+                decay: 0.0,
+                sustain: 1.0,
+                release: 0.0,
+            },
+            1.0,
+            1.0,
+            44100.0,
+        );
+
+        for _ in 0..100 {
+            let sample = voice_saw.tick();
+            assert!((-1.01..=1.01).contains(&sample));
+        }
     }
 }
