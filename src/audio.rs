@@ -2,9 +2,93 @@ use crate::synth::SynthEngine;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, Debug)]
+struct Complex {
+    re: f32,
+    im: f32,
+}
+
+impl std::ops::Add for Complex {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Complex {
+            re: self.re + other.re,
+            im: self.im + other.im,
+        }
+    }
+}
+
+impl std::ops::Sub for Complex {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Complex {
+            re: self.re - other.re,
+            im: self.im - other.im,
+        }
+    }
+}
+
+impl std::ops::Mul for Complex {
+    type Output = Self;
+    fn mul(self, other: Self) -> Self {
+        Complex {
+            re: self.re * other.re - self.im * other.im,
+            im: self.re * other.im + self.im * other.re,
+        }
+    }
+}
+
+fn cooley_tukey_fft(input: &[f32]) -> Vec<f32> {
+    let n = input.len();
+    if !n.is_power_of_two() {
+        return vec![0.0; n / 2];
+    }
+
+    let mut a = vec![Complex { re: 0.0, im: 0.0 }; n];
+    let mut j = 0;
+    for i in 0..n {
+        a[j] = Complex { re: input[i], im: 0.0 };
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+    }
+
+    let mut len = 2;
+    while len <= n {
+        let angle = -2.0 * std::f32::consts::PI / (len as f32);
+        let wlen = Complex {
+            re: angle.cos(),
+            im: angle.sin(),
+        };
+        for i in (0..n).step_by(len) {
+            let mut w = Complex { re: 1.0, im: 0.0 };
+            for k in 0..len / 2 {
+                let u = a[i + k];
+                let t = a[i + k + len / 2] * w;
+                a[i + k] = u + t;
+                a[i + k + len / 2] = u - t;
+                w = w * wlen;
+            }
+        }
+        len <<= 1;
+    }
+
+    let mut magnitudes = vec![0.0; n / 2];
+    let norm = n as f32 / 2.0;
+    for i in 0..n / 2 {
+        let mag = (a[i].re * a[i].re + a[i].im * a[i].im).sqrt();
+        magnitudes[i] = mag / norm;
+    }
+    magnitudes
+}
+
 pub struct VisualizerBuffer {
     pub samples: Vec<f32>,
     pub write_ptr: usize,
+    pub fft_history: Vec<Vec<f32>>,
 }
 
 impl VisualizerBuffer {
@@ -12,6 +96,7 @@ impl VisualizerBuffer {
         Self {
             samples: vec![0.0; size],
             write_ptr: 0,
+            fft_history: Vec::new(),
         }
     }
 
@@ -31,6 +116,43 @@ impl VisualizerBuffer {
             *item = self.samples[(self.write_ptr + i) % len];
         }
         ordered
+    }
+
+    pub fn get_fft_history(&mut self, history_len: usize) -> Vec<Vec<f32>> {
+        let samples = self.get_samples();
+        let n = samples.len(); // should be 512
+
+        // 1. Apply Hann window
+        let mut windowed = vec![0.0; n];
+        for i in 0..n {
+            let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (n as f32 - 1.0)).cos());
+            windowed[i] = samples[i] * w;
+        }
+
+        // 2. Compute FFT
+        let current_fft = cooley_tukey_fft(&windowed);
+
+        // 3. Smooth with previous FFT (if available) using decay-only smoothing
+        let mut smoothed_fft = current_fft.clone();
+        if let Some(prev) = self.fft_history.first() {
+            for i in 0..smoothed_fft.len() {
+                smoothed_fft[i] = smoothed_fft[i].max(prev[i] * 0.75);
+            }
+        }
+
+        // 4. Insert at the front (newest)
+        self.fft_history.insert(0, smoothed_fft);
+
+        // 5. Manage history length
+        if self.fft_history.len() > history_len {
+            self.fft_history.truncate(history_len);
+        } else {
+            while self.fft_history.len() < history_len {
+                self.fft_history.push(vec![0.0; n / 2]);
+            }
+        }
+
+        self.fft_history.clone()
     }
 }
 

@@ -6,101 +6,140 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::sync::{Arc, Mutex};
 
-pub fn draw_waveform_visualizer(f: &mut Frame, area: Rect, vis_buf: &Arc<Mutex<VisualizerBuffer>>) {
-    let samples = {
-        let buf = vis_buf.lock().unwrap_or_else(|e| e.into_inner());
-        buf.get_samples()
-    };
+fn interpolate_rgb(c1: (u8, u8, u8), c2: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        ((c1.0 as f32) + (c2.0 as f32 - c1.0 as f32) * t) as u8,
+        ((c1.1 as f32) + (c2.1 as f32 - c1.1 as f32) * t) as u8,
+        ((c1.2 as f32) + (c2.2 as f32 - c1.2 as f32) * t) as u8,
+    )
+}
 
+fn get_cyberpunk_color(v: f32) -> Color {
+    // Gradient levels:
+    // 0.0 -> COLOR_BASE (30, 30, 46) - Silence
+    // 0.2 -> COLOR_BLUE (137, 180, 250) - Low energy
+    // 0.5 -> COLOR_MAUVE (203, 166, 247) - Medium energy
+    // 0.8 -> COLOR_PEACH (250, 179, 135) - High energy
+    // 1.0 -> Color::Rgb(255, 255, 255) - White peak
+    let rgb = if v <= 0.2 {
+        let t = v / 0.2;
+        interpolate_rgb((30, 30, 46), (137, 180, 250), t)
+    } else if v <= 0.5 {
+        let t = (v - 0.2) / 0.3;
+        interpolate_rgb((137, 180, 250), (203, 166, 247), t)
+    } else if v <= 0.8 {
+        let t = (v - 0.5) / 0.3;
+        interpolate_rgb((203, 166, 247), (250, 179, 135), t)
+    } else {
+        let t = (v - 0.8) / 0.2;
+        interpolate_rgb((250, 179, 135), (255, 255, 255), t)
+    };
+    Color::Rgb(rgb.0, rgb.1, rgb.2)
+}
+
+fn get_log_binned_magnitudes(magnitudes: &[f32], num_cols: usize, sample_rate: f32) -> Vec<f32> {
+    let mut cols = vec![0.0; num_cols];
+    let n = magnitudes.len(); // 256
+
+    let min_f = 25.0f32;
+    let max_f = sample_rate / 2.0; // Nyquist limit
+
+    let log_min = min_f.ln();
+    let log_max = max_f.ln();
+    let step = (log_max - log_min) / (num_cols as f32);
+
+    for i in 0..num_cols {
+        let f_start = (log_min + (i as f32) * step).exp();
+        let f_end = (log_min + ((i + 1) as f32) * step).exp();
+
+        let bin_start = ((f_start * (n * 2) as f32) / sample_rate).floor() as usize;
+        let bin_end = ((f_end * (n * 2) as f32) / sample_rate).ceil() as usize;
+
+        let bin_start = bin_start.clamp(0, n - 1);
+        let bin_end = bin_end.clamp(bin_start + 1, n);
+
+        let mut max_val = 0.0f32;
+        for bin in bin_start..bin_end {
+            if magnitudes[bin] > max_val {
+                max_val = magnitudes[bin];
+            }
+        }
+        cols[i] = max_val;
+    }
+    cols
+}
+
+pub fn draw_stft_visualizer(f: &mut Frame, area: Rect, vis_buf: &Arc<Mutex<VisualizerBuffer>>) {
     let width = area.width as usize;
     let height = (area.height as usize).saturating_sub(2);
-    if width == 0 || height == 0 {
+    if width <= 2 || height == 0 {
         return;
     }
 
-    // Downsample the 512 samples into `width` buckets, preserving peak signs
-    let chunk_size = (samples.len() / width).max(1);
-    let mut display_vals = vec![0.0f32; width];
+    let inner_width = width - 2;
+    let inner_height = height;
 
-    for i in 0..width {
-        let start = i * chunk_size;
-        if start >= samples.len() {
+    // Each row of terminal height represents two steps of history using half-block representation
+    let history_len = inner_height * 2;
+
+    let fft_history = {
+        let mut buf = vis_buf.lock().unwrap_or_else(|e| e.into_inner());
+        buf.get_fft_history(history_len)
+    };
+
+    let sample_rate = 44100.0; // Default output target sample rate
+
+    // Construct the colors for the 2D grid
+    // Row 0 is the top pixel (newest), row history_len - 1 is the bottom pixel (oldest)
+    let mut grid_colors = vec![vec![COLOR_BASE; inner_width]; history_len];
+
+    for t in 0..history_len {
+        if t >= fft_history.len() {
             break;
         }
-        let end = (start + chunk_size).min(samples.len());
-        let mut peak = 0.0f32;
-        for j in start..end {
-            let val = samples[j];
-            if val.abs() > peak.abs() {
-                peak = val;
-            }
-        }
-        display_vals[i] = peak;
-    }
+        let magnitudes = &fft_history[t];
+        let binned = get_log_binned_magnitudes(magnitudes, inner_width, sample_rate);
 
-    // Create a character grid of size [height][width]
-    let mut grid = vec![vec![' '; width]; height];
-    let mid = height / 2;
-
-    // Draw baseline
-    for x in 0..width {
-        grid[mid][x] = '⠤';
-    }
-
-    // Draw waveform bars
-    for x in 0..width {
-        // Apply log-like scaling to scale the visual dynamics while preserving the sign
-        let val = display_vals[x];
-        let sign = if val >= 0.0 { 1.0 } else { -1.0 };
-        let scaled_abs = val.abs().sqrt().clamp(0.0, 1.0);
-        let scaled_val = sign * scaled_abs;
-
-        let offset = (scaled_val * (mid as f32)).round() as isize;
-        let target_y = (mid as isize - offset).clamp(0, height as isize - 1) as usize;
-
-        if target_y <= mid {
-            for y in target_y..=mid {
-                // Positive peak elements (fill up)
-                grid[y][x] = if y == target_y && y < mid {
-                    '▄'
-                } else {
-                    '█'
-                };
-            }
-        } else {
-            for y in mid..=target_y {
-                // Negative peak elements (fill down)
-                grid[y][x] = if y == target_y && y > mid {
-                    '▀'
-                } else {
-                    '█'
-                };
-            }
+        for col in 0..inner_width {
+            let mag = binned[col];
+            // Convert to dB with noise floor at -50 dB
+            let db = 20.0 * (mag + 1e-5).log10();
+            let normalized = ((db + 50.0) / 50.0).clamp(0.0, 1.0);
+            grid_colors[t][col] = get_cyberpunk_color(normalized);
         }
     }
 
-    // Convert the grid of characters to Paragraph Lines
-    let mut lines = Vec::with_capacity(height);
-    for y in 0..height {
-        let row_str: String = grid[y].iter().collect();
-        lines.push(Line::from(vec![Span::styled(
-            row_str,
-            Style::default().fg(COLOR_TEAL),
-        )]));
+    // Render using half-blocks '▄'
+    let mut lines = Vec::with_capacity(inner_height);
+    for row in 0..inner_height {
+        let mut spans = Vec::with_capacity(inner_width);
+        for col in 0..inner_width {
+            // Top half-pixel is maps to history row (row * 2)
+            // Bottom half-pixel maps to history row (row * 2 + 1)
+            let top_color = grid_colors[row * 2][col];
+            let bottom_color = grid_colors[row * 2 + 1][col];
+
+            spans.push(Span::styled(
+                "▄",
+                Style::default().fg(bottom_color).bg(top_color),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
 
-    let wave_widget = Paragraph::new(lines).block(
+    let stft_widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(COLOR_SURFACE0))
             .title(Span::styled(
-                " Real-Time Waveform Analyzer ",
-                Style::default().fg(COLOR_TEAL).bold(),
+                " Real-Time STFT Spectrogram ",
+                Style::default().fg(COLOR_MAUVE).bold(),
             )),
     );
 
-    f.render_widget(wave_widget, area);
+    f.render_widget(stft_widget, area);
 }
 
 // Spark/particle structure for physical keyboard note events
