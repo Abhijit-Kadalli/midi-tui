@@ -2,7 +2,7 @@
 
 > **A Real-Time, Low-Latency Terminal Digital Audio Workstation (TUI DAW), Synthesizer & Step Sequencer built in Rust.**
 
-`midi-tui` brings high-performance electronic music production directly to the command line. Featuring multiple polyphonic synthesis engines, a visual step sequencer, an audio mixer board, real-time waveform analyzers, and plug-and-play external hardware MIDI controller scanning and monitoring, it combines terminal efficiency with premium audio engineering.
+`midi-tui` brings high-performance electronic music production directly to the command line. Featuring multiple polyphonic synthesis engines, a visual step sequencer, an audio mixer board, real-time STFT spectrogram visualizers, and plug-and-play external hardware MIDI controller scanning and monitoring, it combines terminal efficiency with premium audio engineering.
 
 Designed with a sleek **Catppuccin Mocha** dark mode palette and animated elements, `midi-tui` is highly responsive, lightweight, and low-latency (<15ms stream feedback).
 
@@ -46,7 +46,7 @@ Each of the 4 mixer tracks can be loaded with any of our 6 standard and physical
 ### 4. Interactive Mixer & DSP Rack
 * Multi-channel mixer board featuring volume sliders, panning dials, track mute, and solo controls.
 * Master stereo delay unit (Feedback & Delay Time controls) and global resonant filter rack (adjustable in the Synth Parameter Editor tab).
-* Floating real-time soundwave visualizer rendering master output waveforms using custom block/bar visualizer cells.
+* Floating real-time STFT spectrogram visualizer rendering frequency magnitudes over time using high-resolution half-blocks and custom Catppuccin Cyberpunk color gradients.
 
 ---
 
