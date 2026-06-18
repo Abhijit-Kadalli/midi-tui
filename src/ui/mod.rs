@@ -17,7 +17,7 @@ use self::device_manager::draw_device_manager;
 use self::mixer::{MixerFocusField, draw_mixer};
 use self::piano_roll::{PianoRollState, draw_piano_roll};
 use self::synth_editor::{SynthFocusField, draw_synth_editor};
-use self::visualizers::{Sparkle, draw_keyboard_visualizer, draw_waveform_visualizer};
+use self::visualizers::{Sparkle, draw_keyboard_visualizer, draw_stft_visualizer};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActiveTab {
@@ -88,7 +88,7 @@ pub fn draw_main_ui(
         ])
         .split(footer_area);
 
-    draw_waveform_visualizer(f, footer_splits[0], vis_buf);
+    draw_stft_visualizer(f, footer_splits[0], vis_buf);
     draw_keyboard_visualizer(f, footer_splits[1], synth, sparkles);
 
     // --- RENDER MAIN BODY ---
